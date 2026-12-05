@@ -105,6 +105,7 @@ namespace TokenBar.I18n
         public string TimeMinutes => IsChinese ? "剩余 {0}分钟" : "{0}m left";
         public string LocalCacheNote => IsChinese ? "来自 Claude Code 本地缓存 · {0}" : "From Claude Code local cache · {0}";
         public string LocalCacheNoteNoTime => IsChinese ? "来自 Claude Code 本地缓存" : "From Claude Code local cache";
+        public string GeminiWeeklyUnavailable => IsChinese ? "周额度暂不可用" : "Weekly quota unavailable";
         public string AgeJustNow => IsChinese ? "刚刚" : "just now";
         public string AgeMinutesAgo => IsChinese ? "{0} 分钟前" : "{0}m ago";
         public string AgeHoursAgo => IsChinese ? "{0} 小时前" : "{0}h ago";

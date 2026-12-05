@@ -30,9 +30,12 @@ public actor GeminiService {
     ]
     static let preferredCloudCodeEndpointKey = "geminiCloudCodeEndpoint"
 
-    // 配额后端按 User-Agent 中的客户端版本选择返回分组。2026-10-22 对照实测：
-    // 裸 "antigravity" 和 1.0.0 仅返回 Claude/GPT 组；官方 2.25.0 协议版本
-    // 能返回 Gemini 的 weekly/5h。此处是接口兼容版本，不是 TokenBar 的应用版本。
+    // 配额后端曾按 User-Agent 中的客户端版本选择返回分组（2026-10-22 对照实测：裸 "antigravity"
+    // 和 1.0.0 仅返回 Claude/GPT 组，官方 2.25.0 协议版本能返回 Gemini 的 weekly/5h）。
+    // 2026-12-05 同凭据复测：2.25.0、2.38.0、裸 UA 的返回逐字节相同，都不含 Gemini 组——版本号
+    // 已不是判别条件，跟到当前官方版本也拿不回周额度。保留 2.25.0：没有证据表明别的值更好。
+    // 远程链路拿不到周额度时由 RemoteQuotaOutcome 标出（卡片提示 + WARN），不再静默。
+    // 与 Windows 端 GeminiService.CloudCodeUserAgent 同源；这是接口兼容版本，不是 TokenBar 的应用版本。
     private static let cloudCodeUserAgent = "antigravity/2.25.0"
 
     // The OAuth client pair used for token refresh is the public "installed app" client that
@@ -217,7 +220,8 @@ public actor GeminiService {
     /// 20s 硬预算已经把最坏耗时钉死，限额放宽到覆盖全部组合，由预算兜底。
     private static let tokenClientCandidateLimit = 8
 
-    private struct QuotaAuthError: Error {}
+    /// 401/403 的标记错误。internal 而非 private：单测要能断言「鉴权被拒时上抛的就是它」（与 Windows 端同口径）。
+    struct QuotaAuthError: Error {}
 
     private var isZh: Bool { LocalizationManager.shared.effectiveLanguage == "zh" }
 
@@ -865,12 +869,30 @@ public actor GeminiService {
         return URLSession(configuration: config, delegate: LocalhostTrustDelegate.shared, delegateQueue: nil)
     }()
 
-    private static var cachedLocalServerEndpoint: (port: Int, csrfToken: String)?
+    /// 上一轮命中的本地服务。第 2 轮起先试它，省掉进程扫描。
+    /// 带着令牌来源与 lsVersion：走缓存的轮次也要能在命中日志里报出「令牌来源=…」。
+    private struct CachedLocalServer: Sendable {
+        var port: Int
+        var csrfToken: String
+        var source: LocalTokenSource
+        var lsVersion: String?
+    }
+
+    /// CSRF token 的来源。前两个与进程绑定，发现文件靠 pid 匹配（pid 可能被复用），排在最后。
+    enum LocalTokenSource: String, Sendable {
+        case argv
+        case environment
+        case hubDiscovery
+    }
+
+    private static var cachedLocalServerEndpoint: CachedLocalServer?
 
     struct LocalLanguageServerCandidate: Sendable {
         let pid: pid_t
         let csrfToken: String
         let ports: [Int]
+        var tokenSource: LocalTokenSource = .argv
+        var lsVersion: String? = nil
     }
 
     /// 一次进程扫描的结果。`cloudCodeEndpoint` 只要看到启动参数就带上，与探针能否查通无关——
@@ -878,61 +900,249 @@ public actor GeminiService {
     struct LocalLanguageServerScan: Sendable {
         var candidates: [LocalLanguageServerCandidate] = []
         var cloudCodeEndpoint: String?
+        /// 进程表里到底有没有 language_server：未命中日志据此区分「无进程」与「有进程但取不到令牌」
+        var sawLanguageServer = false
+        /// 进程表读不到（ps 没有输出）：未命中日志报「进程扫描失败」而不是「无进程」
+        var processListUnavailable = false
+        /// 逐进程的落空原因（取不到令牌 / 没有监听端口），只进未命中日志
+        var skipReasons: [String] = []
+    }
+
+    /// hub 发现文件（~/.gemini/antigravity/daemon/hub_*.json）的一条记录。
+    /// 文件名里的端口是 httpPort，本地通道用的是 httpsPort，以文件内容为准。
+    struct HubDiscoveryEntry: Sendable, Equatable {
+        var pid: pid_t
+        var httpsPort: Int
+        var httpPort: Int?
+        var lsVersion: String?
+        var csrfToken: String?
+        var modifiedAt: Date
+    }
+
+    /// 本地通道一次命中的结果。warnings 是该打成 WARN 的行（本地响应的判据自检），由 fetchQuota 落日志；
+    /// tokenSource 与 lsVersion 只进日志，不参与任何决策。
+    struct LocalChannelResult {
+        var fiveHour: TokenWindow?
+        var weekly: TokenWindow?
+        var scopedWeekly: TokenWindow?
+        var warnings: [String] = []
+        var tokenSource: LocalTokenSource = .argv
+        var lsVersion: String? = nil
+        var fromCache = false
     }
 
     /// 新版 language_server 不再从 argv 读 CSRF token（argv 对所有用户可见），改读环境变量；
-    /// 旧版仍是 `--csrf_token`。两种来源都要认，否则 IDE 一升级快速通道就静默失效。
+    /// 旧版仍是 `--csrf_token`。2.38.0 起两个地方都没有，令牌只写进 hub 发现文件。
+    /// 三种来源都要认，否则 IDE 一升级快速通道就静默失效。
     static let languageServerCsrfEnvironmentKey = "ANTIGRAVITY_SERVER_CSRF_TOKEN"
+
+    /// hub 发现文件所在目录：~/.gemini/antigravity/daemon
+    static var hubDiscoveryDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity/daemon", isDirectory: true)
+    }
+
+    /// os.Logger 对非字面量插值默认打 <private>。这里的诊断行只含主机名、分组名、桶名、端口、耗时与
+    /// 异常类型名，统一按 public 记，否则 log show 回溯时全是脱敏占位。
+    private static func logProviderInfo(_ message: String) {
+        Log.provider.info("\(message, privacy: .public)")
+    }
+
+    private static func logProviderWarning(_ message: String) {
+        Log.provider.warning("\(message, privacy: .public)")
+    }
+
+    private static func elapsedMilliseconds(since start: Date) -> Int {
+        Int(Date().timeIntervalSince(start) * 1000)
+    }
+
+    static func describeTokenSource(_ source: LocalTokenSource) -> String {
+        switch source {
+        case .argv: return "argv"
+        case .environment: return "环境变量"
+        case .hubDiscovery: return "hub 发现文件"
+        }
+    }
+
+    // lsVersion 只进日志（「令牌来源=hub 发现文件，lsVersion=2.38.0」），不参与任何决策
+    private static func describeLsVersion(_ lsVersion: String?) -> String {
+        guard let lsVersion else { return "" }
+        return "，lsVersion=\(lsVersion)"
+    }
 
     /// 探测本地正在运行的 Antigravity LanguageServer（Connect-RPC 端口）。
     /// 当用户在 Antigravity IDE 中使用时，IDE 启动的 language_server 进程直接提供包含「Gemini 4 Argon」在内的全量实时额度。
-    func fetchLocalAntigravityQuota() async -> (fiveHour: TokenWindow?, weekly: TokenWindow?, scopedWeekly: TokenWindow?)? {
-        // 1. 若有缓存的可用探针，先尝试一次极速请求（通常 <10ms）
+    /// 每轮留一行日志：命中带端口与令牌来源，未命中带原因。
+    func fetchLocalAntigravityQuota() async -> LocalChannelResult? {
+        let started = Date()
+        // 0. 若有缓存的可用探针，先尝试一次极速请求（通常 <10ms）
         if let cached = Self.cachedLocalServerEndpoint {
-            if let result = await tryQueryLanguageServerQuota(port: cached.port, csrfToken: cached.csrfToken) {
+            let (cachedQuery, _) = await tryQueryLanguageServerQuota(port: cached.port, csrfToken: cached.csrfToken)
+            if var result = cachedQuery {
+                let cachedSource = Self.describeTokenSource(cached.source)
+                let cachedLsVersion = Self.describeLsVersion(cached.lsVersion)
+                let cachedElapsed = Self.elapsedMilliseconds(since: started)
+                Self.logProviderInfo("provider=gemini 本地通道命中：port=\(cached.port)，令牌来源=\(cachedSource)\(cachedLsVersion)（沿用缓存，\(cachedElapsed)ms）")
+                result.tokenSource = cached.source
+                result.lsVersion = cached.lsVersion
                 return result
             }
             Self.cachedLocalServerEndpoint = nil
         }
 
-        // 2. 扫描本地 language_server 进程及其监听端口
+        // 1. 扫描本地 language_server 进程、令牌来源（argv / 环境变量 / hub 发现文件）与端口
         let scan = await findLocalLanguageServers()
         if let endpoint = scan.cloudCodeEndpoint { noteOfficialCloudCodeEndpoint(endpoint) }
+        guard !scan.candidates.isEmpty else {
+            let elapsed = Self.elapsedMilliseconds(since: started)
+            if scan.processListUnavailable {
+                // ps 没有输出：是工具失败，不是真的没有进程
+                Self.logProviderInfo("provider=gemini 本地通道未命中：进程扫描失败（ps 没有输出）（\(elapsed)ms）")
+            } else if scan.sawLanguageServer {
+                let joined = scan.skipReasons.joined(separator: "；")
+                let reason = joined.isEmpty ? "取不到令牌或监听端口" : joined
+                Self.logProviderInfo("provider=gemini 本地通道未命中：\(reason)（\(elapsed)ms）")
+            } else {
+                Self.logProviderInfo("provider=gemini 本地通道未命中：无 language_server 进程（\(elapsed)ms）")
+            }
+            return nil
+        }
+
+        var reasons: [String] = []
         for server in scan.candidates {
             for port in server.ports {
-                if let result = await tryQueryLanguageServerQuota(port: port, csrfToken: server.csrfToken) {
-                    Self.cachedLocalServerEndpoint = (port, server.csrfToken)
+                let (query, missReason) = await tryQueryLanguageServerQuota(port: port, csrfToken: server.csrfToken)
+                if var result = query {
+                    Self.cachedLocalServerEndpoint = CachedLocalServer(
+                        port: port, csrfToken: server.csrfToken, source: server.tokenSource, lsVersion: server.lsVersion)
+                    let source = Self.describeTokenSource(server.tokenSource)
+                    let lsVersion = Self.describeLsVersion(server.lsVersion)
+                    let elapsed = Self.elapsedMilliseconds(since: started)
+                    Self.logProviderInfo("provider=gemini 本地通道命中：port=\(port)，令牌来源=\(source)\(lsVersion)（\(elapsed)ms）")
+                    result.tokenSource = server.tokenSource
+                    result.lsVersion = server.lsVersion
                     return result
                 }
+                    reasons.append("pid \(server.pid) port \(port) \(missReason)")
             }
         }
+        let joinedReasons = reasons.joined(separator: "；")
+        let elapsed = Self.elapsedMilliseconds(since: started)
+        Self.logProviderInfo("provider=gemini 本地通道未命中：\(joinedReasons)（\(elapsed)ms）")
         return nil
     }
 
-    private func tryQueryLanguageServerQuota(port: Int, csrfToken: String) async -> (fiveHour: TokenWindow?, weekly: TokenWindow?, scopedWeekly: TokenWindow?)? {
+    /// 向本地 language_server 查一次额度的生产包装：接上真实的 URLSession（自签证书、2 秒超时）。
+    /// 返回 (结果, 未命中时的原因)，与 Windows 端 TryQueryLocalLanguageServerAsync 同形。
+    private func tryQueryLanguageServerQuota(port: Int, csrfToken: String) async -> (result: LocalChannelResult?, missReason: String) {
+        let session = Self.localLanguageServerSession
+        let query = await Self.queryLanguageServerQuotaWithReason(port: port, csrfToken: csrfToken) { request in
+            return try await session.data(for: request)
+        }
+        if let result = query.result {
+            Log.provider.info("provider=gemini 成功通过本地 Antigravity LanguageServer (port \(port)) 获取最新额度，含 Argon=\(result.scopedWeekly != nil, privacy: .public)")
+            if result.fromCache {
+                Self.logProviderInfo("provider=gemini 本地通道：port=\(port) 强制刷新超时，改读 language_server 的缓存后命中")
+            }
+        }
+        return query
+    }
+
+    static func localQuotaRequest(port: Int, csrfToken: String, forceRefresh: Bool) -> URLRequest? {
         guard let url = URL(string: "https://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
-        req.httpBody = Data("{\"force_refresh\": true}".utf8)
+        req.httpBody = Data("{\"force_refresh\": \(forceRefresh)}".utf8)
         req.timeoutInterval = 2.0
+        return req
+    }
 
-        do {
-            let (data, resp) = try await Self.localLanguageServerSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return nil
-            }
-            let (fiveHour, weekly, scopedWeekly) = Self.parseGeminiGroupWindows(json)
-            if fiveHour != nil || weekly != nil || scopedWeekly != nil {
-                Log.provider.info("provider=gemini 成功通过本地 Antigravity LanguageServer (port \(port)) 获取最新额度，含 Argon=\(scopedWeekly != nil, privacy: .public)")
-                return (fiveHour, weekly, scopedWeekly)
-            }
-        } catch {
-            return nil
+    /// 向本地 language_server 查一次额度：先发 force_refresh: true；仅当这一下超时时，改发
+    /// force_refresh: false 读它自己的缓存——强制刷新要向 Google 现取，偶尔超过 2 秒，
+    /// 这时退到远程链路反而更慢、更不全。其它失败（非 2xx、连接失败、调用方取消）不重试。
+    /// 响应与远程链路过同一个解析器，也跑同一个判据自检：判据说有周额度而解析不出，随结果带一行 WARN。
+    /// - Parameter send: 发请求、返回响应；超时抛 URLError(.timedOut)
+    static func queryLanguageServerQuota(
+        port: Int,
+        csrfToken: String,
+        send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    ) async -> LocalChannelResult? {
+        let query = await queryLanguageServerQuotaWithReason(port: port, csrfToken: csrfToken, send: send)
+        return query.result
+    }
+
+    /// 同上，并带上未命中原因（只进日志）：查询无窗口 / 查询非 2xx / 查询超时 / 连接失败 / 调用已取消……
+    /// 原因取自最后一次请求，读缓存那一下的结果覆盖前一下的。
+    static func queryLanguageServerQuotaWithReason(
+        port: Int,
+        csrfToken: String,
+        send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    ) async -> (result: LocalChannelResult?, missReason: String) {
+        guard !csrfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return (nil, "令牌为空白")
         }
-        return nil
+
+        func fetch(forceRefresh: Bool) async throws -> (Data, URLResponse) {
+            guard let request = Self.localQuotaRequest(port: port, csrfToken: csrfToken, forceRefresh: forceRefresh) else {
+                throw URLError(.badURL)
+            }
+            return try await send(request)
+        }
+
+        let response: (Data, URLResponse)
+        var fromCache = false
+        do {
+            response = try await fetch(forceRefresh: true)
+        } catch {
+            // 只有「超时」才值得改读缓存；调用方取消、连接失败都直接算未命中
+            guard (error as? URLError)?.code == .timedOut else {
+                return (nil, describeLocalQueryFailure(error))
+            }
+            do {
+                response = try await fetch(forceRefresh: false)
+                fromCache = true
+            } catch {
+                return (nil, "查询超时，读缓存也失败")
+            }
+        }
+
+        let (data, urlResponse) = response
+        guard let http = urlResponse as? HTTPURLResponse else {
+            return (nil, "响应不是 HTTP")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            return (nil, "查询非 2xx（HTTP \(http.statusCode)）")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (nil, "响应不是 JSON")
+        }
+        let (fiveHour, weekly, scopedWeekly) = Self.parseGeminiGroupWindows(json)
+        guard fiveHour != nil || weekly != nil || scopedWeekly != nil else {
+            return (nil, "查询无窗口")
+        }
+
+        var result = LocalChannelResult()
+        result.fiveHour = fiveHour
+        result.weekly = weekly
+        result.scopedWeekly = scopedWeekly
+        result.fromCache = fromCache
+        if weekly == nil, Self.looksLikeGeminiWeeklyPresent(json) {
+            result.warnings.append("gemini 本地 language_server（port=\(port)）的响应含周额度特征，但采纳的组里解析不出周桶（桶字段名可能已变，或周桶在别的组里）：groups=[\(Self.describeSummaryGroups(json))]")
+        }
+        return (result, "")
+    }
+
+    /// 本地查询失败时未命中日志里的一句话。取消与超时各有各的说法，其余按异常类型记。
+    private static func describeLocalQueryFailure(_ error: Error) -> String {
+        if error is CancellationError { return "调用已取消" }
+        if let urlError = error as? URLError {
+            if urlError.code == .cancelled { return "调用已取消" }
+            if urlError.code == .timedOut { return "查询超时" }
+            return "连接失败（URLError \(urlError.errorCode)）"
+        }
+        return "查询失败（\(String(describing: type(of: error)))）"
     }
 
     private func findLocalLanguageServers() async -> LocalLanguageServerScan {
@@ -943,22 +1153,40 @@ public actor GeminiService {
                     // ps eww 只对本人进程显示环境变量。输出里还有该进程的其它环境变量，
                     // 只取要的那一个，用完即弃，绝不落日志。
                     environment: { Self.runSystemTool("/bin/ps", ["eww", "-o", "command=", "-p", "\($0)"]) },
-                    listeningPorts: Self.listeningPorts
+                    listeningPorts: Self.listeningPorts,
+                    // 在后台队列里顺带读 hub 发现文件；目录不存在就当没有
+                    hubEntries: Self.loadHubDiscoveryEntries(dir: Self.hubDiscoveryDirectory),
+                    // 可执行文件路径单取一份：命令行里路径含空格时首个 token 会被截断
+                    executableList: Self.runSystemTool("/bin/ps", ["-ww", "-A", "-o", "pid,comm"])
                 ))
             }
         }
     }
 
     /// 纯扫描逻辑：从 `ps -A -o pid,command` 的输出里挑出 language_server 进程，
-    /// 取 CSRF token（argv 或环境变量）与额度端点（`--cloud_code_endpoint`）。
-    /// 三个输入都注入，单测用 fixture 喂，不依赖本机装没装 Antigravity。
+    /// 取 CSRF token（argv、环境变量或 hub 发现文件）与额度端点（`--cloud_code_endpoint`）。
+    /// 输入全部注入，单测用 fixture 喂，不依赖本机装没装 Antigravity。
+    ///
+    /// 令牌来源的优先级：argv > 环境变量 > hub 发现文件。前两个与进程绑定，发现文件靠 pid 匹配
+    /// （pid 会被别的进程复用），所以排最后；旧版本客户端的行为不变。
+    /// 有效性一律按非空白判定，环境变量读到空串不能挡住发现文件。
     static func scanLocalLanguageServers(
         processList: String?,
         environment: (pid_t) -> String?,
-        listeningPorts: (pid_t) -> [Int]
+        listeningPorts: (pid_t) -> [Int],
+        hubEntries: [HubDiscoveryEntry] = [],
+        executableList: String? = nil
     ) -> LocalLanguageServerScan {
         var scan = LocalLanguageServerScan()
-        guard let processList else { return scan }
+        guard let processList else {
+            // ps 没有输出：记下来，未命中日志据此报「进程扫描失败」而不是「无进程」
+            scan.processListUnavailable = true
+            return scan
+        }
+        // 先扫一遍全表，按可执行文件名取「存活且真是 language_server」的严格集合（候选扫描的宽匹配不动）。
+        // executableList 是 `ps -o pid,comm` 的输出，只有可执行文件路径、不含参数，路径里有空格也认得
+        let liveLanguageServerPids = languageServerPIDs(in: processList, executableList: executableList)
+        scan.sawLanguageServer = !liveLanguageServerPids.isEmpty
         for line in processList.components(separatedBy: .newlines) {
             guard line.contains("language_server") else { continue }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -969,15 +1197,145 @@ public actor GeminiService {
                 scan.cloudCodeEndpoint = endpoint
             }
 
-            let csrfToken = commandFlag(line, name: "--csrf_token")
-                ?? environment(pid).flatMap { environmentValue($0, key: languageServerCsrfEnvironmentKey) }
-            guard let csrfToken, !csrfToken.isEmpty else { continue }
+            // argv 令牌同样按非空白判定：纯空白的值视同缺失，继续试下一来源（与 Windows 同口径）
+            let argvToken = commandFlag(line, name: "--csrf_token").flatMap { token in
+                token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : token
+            }
+            var environmentToken: String?
+            if argvToken == nil {
+                environmentToken = environment(pid).flatMap { environmentValue($0, key: languageServerCsrfEnvironmentKey) }
+            }
+            // 环境变量也按非空白判定（与 Windows 的 IsNullOrWhiteSpace 同口径）：空白串不能挡住发现文件
+            let environmentMissing = (environmentToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hub = (argvToken == nil && environmentMissing)
+                ? selectHubDiscoveryEntry(hubEntries, pid: pid, isLiveLanguageServer: { liveLanguageServerPids.contains($0) })
+                : nil
+            guard let csrfToken = argvToken ?? (environmentMissing ? nil : environmentToken) ?? hub?.csrfToken,
+                  !csrfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                scan.skipReasons.append("pid \(pid) 取不到令牌")
+                continue
+            }
+            let fromHub = argvToken == nil && environmentMissing && hub != nil
 
-            let ports = listeningPorts(pid)
-            guard !ports.isEmpty else { continue }
-            scan.candidates.append(LocalLanguageServerCandidate(pid: pid, csrfToken: csrfToken, ports: ports))
+            // 令牌来自发现文件：直接用 httpsPort，不调 listeningPorts（省掉 lsof）
+            let ports: [Int]
+            if fromHub, let hub {
+                ports = [hub.httpsPort]
+            } else {
+                ports = listeningPorts(pid)
+            }
+            guard !ports.isEmpty else {
+                scan.skipReasons.append("pid \(pid) 没有监听端口")
+                continue
+            }
+
+            let tokenSource: LocalTokenSource
+            if argvToken != nil {
+                tokenSource = .argv
+            } else if fromHub {
+                tokenSource = .hubDiscovery
+            } else {
+                tokenSource = .environment
+            }
+            scan.candidates.append(LocalLanguageServerCandidate(
+                pid: pid,
+                csrfToken: csrfToken,
+                ports: ports,
+                tokenSource: tokenSource,
+                lsVersion: fromHub ? hub?.lsVersion : nil
+            ))
         }
         return scan
+    }
+
+    /// 存活且可执行文件名是 language_server 的 pid 集合。命令里只是提到 language_server 的进程
+    /// （`tail … language_server.log`、grep）不算；旧版二进制名 language_server_macos 算在内。
+    ///
+    /// 两个来源取并集，哪一份读不到或格式变了都还有另一份兜底：
+    /// - `processList`（`ps -o pid,command`）：取每行首个 token 的 basename。它在路径含空格时会截断，
+    ///   但不会误报——首个 token 的 basename 得以 language_server 开头；
+    /// - `executableList`（`ps -o pid,comm`）：整行只剩可执行文件路径，路径含空格也认得。
+    static func languageServerPIDs(in processList: String, executableList: String? = nil) -> Set<pid_t> {
+        var pids: Set<pid_t> = []
+        for line in processList.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard parts.count == 2, let pid = Int32(parts[0]),
+                  let executable = parts[1].split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true).first else { continue }
+            if URL(fileURLWithPath: String(executable)).lastPathComponent.hasPrefix("language_server") {
+                pids.insert(pid)
+            }
+        }
+        if let executableList {
+            for line in executableList.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+                guard parts.count == 2, let pid = Int32(parts[0]) else { continue }
+                if URL(fileURLWithPath: String(parts[1])).lastPathComponent.hasPrefix("language_server") {
+                    pids.insert(pid)
+                }
+            }
+        }
+        return pids
+    }
+
+    /// 解析一份 hub 发现文件。pid 为正、httpsPort 在 1～65535、csrfToken 非空白才算有效，否则返回 nil；
+    /// httpPort 与 lsVersion 可缺。
+    static func parseHubDiscoveryJSON(_ json: String, modifiedAt: Date) -> HubDiscoveryEntry? {
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pid = jsonInt(object["pid"]), pid > 0, let pidValue = pid_t(exactly: pid),
+              let httpsPort = jsonInt(object["httpsPort"]), (1...65535).contains(httpsPort),
+              let csrfToken = object["csrfToken"] as? String,
+              !csrfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return HubDiscoveryEntry(
+            pid: pidValue,
+            httpsPort: httpsPort,
+            httpPort: jsonInt(object["httpPort"]),
+            lsVersion: object["lsVersion"] as? String,
+            csrfToken: csrfToken,
+            modifiedAt: modifiedAt
+        )
+    }
+
+    /// JSON 数值 → Int：整数才算；布尔在 Swift 里也能 cast 成 NSNumber，要排掉。
+    private static func jsonInt(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return Int(exactly: number.doubleValue)
+    }
+
+    /// 读 dir 下全部 hub_*.json。单个文件损坏或读不了就跳过；目录不存在返回空。
+    static func loadHubDiscoveryEntries(dir: URL) -> [HubDiscoveryEntry] {
+        let modificationKey = Set([URLResourceKey.contentModificationDateKey])
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(modificationKey)) else { return [] }
+        var entries: [HubDiscoveryEntry] = []
+        for file in files where file.lastPathComponent.hasPrefix("hub_") && file.pathExtension == "json" {
+            // 被占用、刚被删掉、读到一半：跳过这一份
+            guard let data = try? Data(contentsOf: file),
+                  let json = String(data: data, encoding: .utf8),
+                  let modified = try? file.resourceValues(forKeys: modificationKey).contentModificationDate,
+                  let entry = parseHubDiscoveryJSON(json, modifiedAt: modified) else { continue }
+            entries.append(entry)
+        }
+        return entries
+    }
+
+    /// 从发现记录里挑出可用于 pid 的那一条。isLiveLanguageServer 给出「当前存活且进程名是 language_server」的 pid 集合：
+    /// 发现文件靠 pid 匹配，而 pid 会被别的进程复用，所以 pid 不在那个集合里就不选。
+    /// 同一个 pid 有多份文件时取修改时间最新的。
+    static func selectHubDiscoveryEntry(
+        _ entries: [HubDiscoveryEntry],
+        pid: pid_t,
+        isLiveLanguageServer: (pid_t) -> Bool
+    ) -> HubDiscoveryEntry? {
+        guard isLiveLanguageServer(pid) else { return nil }
+        return entries
+            .filter { entry in
+                entry.pid == pid
+                    && (1...65535).contains(entry.httpsPort)
+                    && !(entry.csrfToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            .max { $0.modifiedAt < $1.modifiedAt }
     }
 
     /// `--flag value` 与 `--flag=value` 两种写法都认；`--flag_xxx` 这类更长的参数名不算命中。
@@ -1004,7 +1362,10 @@ public actor GeminiService {
             let startsEntry = range.lowerBound == psOutput.startIndex
                 || psOutput[psOutput.index(before: range.lowerBound)].isWhitespace
             let after = psOutput[range.upperBound...]
-            if startsEntry,
+            // 值为空（KEY= 后面直接是空白或行尾）时不能把下一个变量当成值：
+            // 下面带 omittingEmptySubsequences 的切分会跳过前导空白，所以先看第一个字符
+            let startsWithValue = after.first.map { !$0.isWhitespace } ?? false
+            if startsEntry, startsWithValue,
                let value = after.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace }).first,
                !value.isEmpty {
                 return String(value)
@@ -1081,21 +1442,26 @@ public actor GeminiService {
     /// Antigravity 钥匙串条目 > `~/.gemini` 文件 > 快照。自有登录走通时完全不碰外来
     /// 钥匙串——ACL 授权丢失、Antigravity 重登轮换 token 都与它无关，这是「一劳永逸」
     /// 的那条路；自有凭证被判 invalid_grant 时清掉并当场落到旧链路，额度尽量不失联。
-    public func fetchQuota(token: String?, storedRefreshToken: String? = nil) async throws -> (fiveHour: TokenWindow?, weekly: TokenWindow?, scopedWeekly: TokenWindow?, account: String?, refreshToken: String?) {
+    ///
+    /// 返回元组末尾的 weeklyUnavailable：这一轮没拿到周额度（返回的 weekly 为 nil），不分数据来自
+    /// 本地通道还是远程链路。调用方据此在卡片上提示，免得「只有 5 小时窗」的结果冒充完整结果。
+    public func fetchQuota(token: String?, storedRefreshToken: String? = nil) async throws -> (fiveHour: TokenWindow?, weekly: TokenWindow?, scopedWeekly: TokenWindow?, account: String?, refreshToken: String?, weeklyUnavailable: Bool) {
         try Task.checkCancellation()
 
         // 优先尝试本地正在运行的 Antigravity LanguageServer：
         // 当用户打开 Antigravity IDE 时，本地服务直接持有最全且权威的实时额度（含 Gemini 4 Argon），
         // 且无需消耗网络与令牌刷新，零延迟。
         if let localQuota = await fetchLocalAntigravityQuota() {
+            for line in localQuota.warnings { Self.logProviderWarning(line) }
             let local = await readLocalGeminiConfig(storedRefreshToken: storedRefreshToken)
             let account = local.account ?? (isZh ? "Antigravity 本地" : "Antigravity Local")
-            return (localQuota.fiveHour, localQuota.weekly, localQuota.scopedWeekly, account, local.refreshToken ?? storedRefreshToken)
+            return (localQuota.fiveHour, localQuota.weekly, localQuota.scopedWeekly, account, local.refreshToken ?? storedRefreshToken, localQuota.weekly == nil)
         }
 
         if let own = await loadOwnRefreshToken(), !own.isEmpty {
             do {
-                return try await fetchQuotaWithOwnCredential(own)
+                let (outcome, account) = try await fetchQuotaWithOwnCredential(own)
+                return (outcome.fiveHour, outcome.weekly, outcome.scopedWeekly, account, nil, outcome.weeklyMissing)
             } catch let error as CredentialError where error.stage == .ownLoginRevoked {
                 clearOwnRefreshToken()
                 // 落到下面的本地链路；若本地链路也失败，最终错误按它的阶段报
@@ -1135,20 +1501,20 @@ public actor GeminiService {
             throw CredentialError(local.keychainDenied ? .keychainACL : .noCredentials)
         }
 
-        let (fiveHour, weekly, scopedWeekly) = try await legacyQuotaWithAuthRetry(accessToken, refreshToken: refreshToken)
+        let remote = try await legacyQuotaWithAuthRetry(accessToken, refreshToken: refreshToken)
 
         if detectedAccount == nil {
             detectedAccount = await fetchUserInfo(token: accessToken)
         }
 
-        return (fiveHour, weekly, scopedWeekly, detectedAccount ?? (isZh ? "Google 账号" : "Google Account"), refreshToken)
+        return (remote.fiveHour, remote.weekly, remote.scopedWeekly, detectedAccount ?? (isZh ? "Google 账号" : "Google Account"), refreshToken, remote.weeklyMissing)
     }
 
     /// 自有登录凭证的完整路径：刷新 → 配额 → 账号，任何一环失败都按阶段抛 `CredentialError`。
     ///
-    /// 返回值里的 refreshToken 恒为 nil：它供调用方快照进 `geminiRefreshToken`（Antigravity 链路的兜底槽），
-    /// 自有 token 已在自己的钥匙串条目里，交出去只会覆盖掉 Antigravity 的快照。
-    private func fetchQuotaWithOwnCredential(_ refreshToken: String) async throws -> (fiveHour: TokenWindow?, weekly: TokenWindow?, scopedWeekly: TokenWindow?, account: String?, refreshToken: String?) {
+    /// 返回远程链路的结果与账号显示名。它不交出 refresh_token：自有 token 已在自己的钥匙串条目里，
+    /// 交出去只会覆盖掉 `geminiRefreshToken` 槽里 Antigravity 的快照。
+    private func fetchQuotaWithOwnCredential(_ refreshToken: String) async throws -> (outcome: RemoteQuotaOutcome, account: String?) {
         let accessToken: String
         if let cached = cachedAccessToken, Date() < cachedAccessTokenExpiry {
             accessToken = cached
@@ -1166,12 +1532,12 @@ public actor GeminiService {
         }
 
         do {
-            let (fiveHour, weekly, scopedWeekly) = try await fetchAntigravityQuota(accessToken: accessToken)
+            let outcome = try await fetchAntigravityQuotaOutcome(accessToken: accessToken)
             if ownAccountHint == nil, let fetched = await fetchUserInfo(token: accessToken) {
                 ownAccountHint = fetched
             }
             let account = ownAccountHint ?? (isZh ? "Google 账号" : "Google Account")
-            return (fiveHour, weekly, scopedWeekly, account, nil)
+            return (outcome, account)
         } catch is QuotaAuthError {
             // 缓存的 token 刚好跨过过期线：强制刷新一次再试；仍被拒才判 quotaRejected。
             cachedAccessToken = nil
@@ -1179,12 +1545,12 @@ public actor GeminiService {
             switch await refreshGoogleAccessToken(refreshToken: refreshToken) {
             case .success(let refreshed, _):
                 do {
-                    let (fiveHour, weekly, scopedWeekly) = try await fetchAntigravityQuota(accessToken: refreshed)
+                    let outcome = try await fetchAntigravityQuotaOutcome(accessToken: refreshed)
                     if ownAccountHint == nil, let fetched = await fetchUserInfo(token: refreshed) {
                         ownAccountHint = fetched
                     }
                     let account = ownAccountHint ?? (isZh ? "Google 账号" : "Google Account")
-                    return (fiveHour, weekly, scopedWeekly, account, nil)
+                    return (outcome, account)
                 } catch is QuotaAuthError {
                     throw CredentialError(.quotaRejected)
                 }
@@ -1200,15 +1566,15 @@ public actor GeminiService {
     }
 
     /// Fetches quota; on auth rejection refreshes the token (when possible) and retries once.
-    private func legacyQuotaWithAuthRetry(_ accessToken: String, refreshToken: String?) async throws -> (fiveHour: TokenWindow?, weekly: TokenWindow?, scopedWeekly: TokenWindow?) {
+    private func legacyQuotaWithAuthRetry(_ accessToken: String, refreshToken: String?) async throws -> RemoteQuotaOutcome {
         do {
-            return try await fetchAntigravityQuota(accessToken: accessToken)
+            return try await fetchAntigravityQuotaOutcome(accessToken: accessToken)
         } catch is QuotaAuthError {
             guard let refreshToken else { throw CredentialError(.quotaRejected) }
             switch await refreshGoogleAccessToken(refreshToken: refreshToken) {
             case .success(let refreshed, _):
                 do {
-                    return try await fetchAntigravityQuota(accessToken: refreshed)
+                    return try await fetchAntigravityQuotaOutcome(accessToken: refreshed)
                 } catch is QuotaAuthError {
                     throw CredentialError(.quotaRejected)
                 }
@@ -1223,6 +1589,27 @@ public actor GeminiService {
         }
     }
 
+    /// 远程链路一轮的结果。weeklyMissing = 这一轮没拿到周额度（weekly 为 nil）；warnings 是该打成 WARN 的行——
+    /// 由 fetchAntigravityQuotaOutcome 落日志，测试据此断言「退化必留痕」。
+    /// 字段与 Windows 端 GeminiService.RemoteQuotaOutcome 一一对应。
+    struct RemoteQuotaOutcome {
+        var fiveHour: TokenWindow?
+        var weekly: TokenWindow?
+        var scopedWeekly: TokenWindow?
+        var weeklyMissing: Bool
+        /// 走了按模型回退
+        var usedModelFallback: Bool
+        /// 每端点一行，供 INFO 日志；不含账号标识
+        var diagnostics: String
+        var warnings: [String]
+    }
+
+    /// 旧签名的薄包装：既有用例对它做三元组解构。新的调用方与用例走 fetchAntigravityQuotaOutcome。
+    func fetchAntigravityQuota(accessToken: String) async throws -> (TokenWindow?, TokenWindow?, TokenWindow?) {
+        let outcome = try await fetchAntigravityQuotaOutcome(accessToken: accessToken)
+        return (outcome.fiveHour, outcome.weekly, outcome.scopedWeekly)
+    }
+
     /// Maps the "Gemini Models" group's weekly / 5-hour buckets of retrieveUserQuotaSummary to TokenWindows,
     /// alongside any "Gemini 4 Argon" scoped quota bucket.
     ///
@@ -1231,38 +1618,235 @@ public actor GeminiService {
     /// 匹配不上，静默退化到只产 5h 窗口的回退——这正是「只有 5 小时额度、没有每周额度」
     /// 那次线上问题的根因。
     ///
-    /// 端点顺序必须是官方客户端在用的那个优先（orderedCloudCodeEndpoints）：两套后端各自记账，
-    /// 排错顺序时先命中的是另一套上恒为满额的 Gemini 桶，「Gemini 永远 100%」的根因。
-    func fetchAntigravityQuota(accessToken: String) async throws -> (TokenWindow?, TokenWindow?, TokenWindow?) {
+    /// **端点级原子**：首个解析出目标窗口的端点被整体采纳，缺的槽位就空着，不从后面的端点补。两套后端
+    /// 各自记账，非首选端点上同名的 Gemini 桶可能恒为满额（v1.7.10 修的「永远 100%」），跨端点拼出来的
+    /// 窗口会在界面上冒充完整结果。首端点一个窗口都没有（或抛了非鉴权异常）时才继续问下一个端点。
+    ///
+    /// 端点顺序必须是官方客户端在用的那个优先（orderedCloudCodeEndpoints）。
+    func fetchAntigravityQuotaOutcome(accessToken: String) async throws -> RemoteQuotaOutcome {
+        let started = Date()
+        let endpoints = orderedCloudCodeEndpoints
+        var diagnostics: [String] = []
+        var warnings: [String] = []
         var lastError: Error?
         var sawSuccessfulSummary = false
-        for base in orderedCloudCodeEndpoints {
+
+        for base in endpoints {
             try Task.checkCancellation()
+            let host = Self.hostOf(base)
+            let endpointStarted = Date()
             do {
                 let summary = try await postCloudCodeOnce(accessToken: accessToken, path: "/v1internal:retrieveUserQuotaSummary", base: base)
-                sawSuccessfulSummary = true
                 let (fiveHour, weekly, scopedWeekly) = Self.parseGeminiGroupWindows(summary)
+                // postCloudCodeOnce 反序列化失败即抛：走到这里 JSON 一定合法，才算「拿到过汇总」
+                sawSuccessfulSummary = true
+                let groups = Self.describeSummaryGroups(summary)
+                let summaryMs = Self.elapsedMilliseconds(since: endpointStarted)
+                diagnostics.append("\(host): 200 \(summaryMs)ms groups=[\(groups)] 解析=5h:\(Self.yesNo(fiveHour != nil)), weekly:\(Self.yesNo(weekly != nil)), scoped:\(Self.yesNo(scopedWeekly != nil))")
+                if weekly == nil, Self.looksLikeGeminiWeeklyPresent(summary) {
+                    warnings.append("gemini 端点 \(host) 的响应含周额度特征，但采纳的组里解析不出周桶（桶字段名可能已变，或周桶在别的组里）：groups=[\(groups)]")
+                }
+
                 if fiveHour != nil || weekly != nil || scopedWeekly != nil {
-                    return (fiveHour, weekly, scopedWeekly)
+                    if weekly == nil {
+                        // 周窗缺失指账户级的 Gemini 组周桶；按模型圈定的额度（如 Gemini 4 Argon）另计，可与缺失同时存在
+                        let cause = scopedWeekly != nil
+                            ? "端点 \(host) 的响应里没有账户级的周桶（按模型圈定的额度另计）"
+                            : "端点 \(host) 的响应里没有可解析的周桶"
+                        let soFar = diagnostics.joined(separator: "；")
+                        warnings.append("gemini 远程链路退化：没拿到周额度。原因=\(cause)。各端点：\(soFar)")
+                    }
+                    return logRemoteQuotaOutcome(RemoteQuotaOutcome(
+                        fiveHour: fiveHour, weekly: weekly, scopedWeekly: scopedWeekly,
+                        weeklyMissing: weekly == nil, usedModelFallback: false,
+                        diagnostics: diagnostics.joined(separator: "；"), warnings: warnings), started: started)
                 }
             } catch is QuotaAuthError {
                 // 401/403 是令牌级问题，换端点无意义——抛给上层走刷新重试
                 throw QuotaAuthError()
             } catch {
                 if Self.isCancellation(error) { throw CancellationError() }
+                // 超时、连接失败、非 2xx、JSON 不合法：记下被吞掉的异常，继续下一个端点
                 lastError = error
+                let failedMs = Self.elapsedMilliseconds(since: endpointStarted)
+                diagnostics.append("\(host): 异常 \(Self.errorTypeName(error))（已吞掉）\(failedMs)ms")
             }
         }
+
         guard sawSuccessfulSummary else {
             throw lastError ?? URLError(.badServerResponse)
         }
 
         // Older/alternative response shape: fall back to per-model quota and aggregate the gemini family.
-        let (fiveHour, weekly) = try await fetchAntigravityModelsFallback(accessToken: accessToken)
-        guard fiveHour != nil || weekly != nil else {
+        // 回退只产 5 小时窗，周窗恒为 nil（fetchAvailableModels 的 quotaInfo 是 5 小时口径）——必须留痕。
+        let summarySoFar = diagnostics.joined(separator: "；")
+        warnings.append("gemini 远程链路退化：没拿到周额度。原因=各端点均无 Gemini 组，进入按模型回退。各端点：\(summarySoFar)")
+
+        // 回退逐端点、首个 2xx 即用（响应形状与端点无关的接口不必逐个解析）
+        var fallbackFiveHour: TokenWindow?
+        var modelsFrom: String?
+        for base in endpoints {
+            try Task.checkCancellation()
+            let host = Self.hostOf(base)
+            let endpointStarted = Date()
+            do {
+                let models = try await postCloudCodeOnce(accessToken: accessToken, path: "/v1internal:fetchAvailableModels", base: base)
+                fallbackFiveHour = Self.parseAntigravityModelsFallback(models)
+                modelsFrom = host
+                let modelsMs = Self.elapsedMilliseconds(since: endpointStarted)
+                diagnostics.append("\(host): fetchAvailableModels 200 \(modelsMs)ms")
+                break
+            } catch is QuotaAuthError {
+                throw QuotaAuthError()
+            } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
+                lastError = error
+                let failedMs = Self.elapsedMilliseconds(since: endpointStarted)
+                diagnostics.append("\(host): fetchAvailableModels 异常 \(Self.errorTypeName(error))（已吞掉）\(failedMs)ms")
+            }
+        }
+        guard modelsFrom != nil else {
+            throw lastError ?? URLError(.badServerResponse)
+        }
+        guard let fallbackFiveHour else {
             throw NSError(domain: "GeminiService", code: 0, userInfo: [NSLocalizedDescriptionKey: isZh ? "Antigravity 额度响应中未找到 Gemini 配额数据" : "No Gemini quota data found in the Antigravity response"])
         }
-        return (fiveHour, weekly, nil)
+        return logRemoteQuotaOutcome(RemoteQuotaOutcome(
+            fiveHour: fallbackFiveHour, weekly: nil, scopedWeekly: nil,
+            weeklyMissing: true, usedModelFallback: true,
+            diagnostics: diagnostics.joined(separator: "；"), warnings: warnings), started: started)
+    }
+
+    /// 把结果里的 WARN 行落日志，再记一条带每端点诊断与总耗时的 INFO，然后原样返回。
+    private func logRemoteQuotaOutcome(_ outcome: RemoteQuotaOutcome, started: Date) -> RemoteQuotaOutcome {
+        for line in outcome.warnings { Self.logProviderWarning(line) }
+        let fallbackText = outcome.usedModelFallback ? "是" : "否"
+        let missingText = outcome.weeklyMissing ? "是" : "否"
+        let totalMs = Self.elapsedMilliseconds(since: started)
+        Self.logProviderInfo("provider=gemini 远程链路 done in \(totalMs)ms（模型回退=\(fallbackText)，周窗缺失=\(missingText)）\(outcome.diagnostics)")
+        return outcome
+    }
+
+    static func hostOf(_ base: String) -> String {
+        URL(string: base)?.host ?? base
+    }
+
+    private static func yesNo(_ value: Bool) -> String {
+        value ? "是" : "否"
+    }
+
+    /// 诊断行里的异常类型名。NSError 在不同系统版本上可能是私有的桥接子类，统一归成稳定的名字。
+    private static func errorTypeName(_ error: Error) -> String {
+        if error is URLError { return "URLError" }
+        let name = String(describing: type(of: error))
+        if name.hasPrefix("_NS") || name.hasPrefix("NSError") { return "NSError" }
+        return name
+    }
+
+    /// 把汇总响应压成一行，例如 `Claude and GPT models[3p-weekly=1, 3p-5h=1]`。只取组名、桶 ID（或 window）
+    /// 与 remainingFraction，供诊断日志使用；不含账号标识。没有 groups 时返回占位符。
+    static func describeSummaryGroups(_ summary: [String: Any]) -> String {
+        let root = (summary["response"] as? [String: Any]) ?? summary
+        guard let groups = root["groups"] as? [[String: Any]] else { return "<无 groups>" }
+        let parts: [String] = groups.map { group in
+            let name = (group["displayName"] as? String) ?? "(未命名)"
+            var bucketTexts: [String] = []
+            if let buckets = group["buckets"] as? [[String: Any]] {
+                for bucket in buckets {
+                    let id = (bucket["bucketId"] as? String) ?? (bucket["window"] as? String) ?? "?"
+                    let fraction: String
+                    if let number = bucket["remainingFraction"] as? NSNumber {
+                        fraction = plainFraction(number)
+                    } else {
+                        fraction = "?"
+                    }
+                    bucketTexts.append("\(id)=\(fraction)")
+                }
+            }
+            let joinedBuckets = bucketTexts.joined(separator: ", ")
+            return "\(name)[\(joinedBuckets)]"
+        }
+        return parts.joined(separator: "; ")
+    }
+
+    /// 最多 4 位小数、不补尾零：与 Windows 端的 "0.####" 同一格式。
+    private static func plainFraction(_ number: NSNumber) -> String {
+        var text = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), number.doubleValue)
+        while text.hasSuffix("0") {
+            text.removeLast()
+        }
+        if text.hasSuffix(".") {
+            text.removeLast()
+        }
+        return text
+    }
+
+    /// 独立于解析器的判据：这份汇总响应里有没有 Gemini 的周额度。只看结构——名字含 gemini 且不含 argon 的组里，
+    /// 是否有一个子对象（桶，不看键名）的整棵子树同时含数值与含 "week" 的字符串（键或值）。
+    ///
+    /// 故意不复用 parseQuotaBucket 认的那几个字段名：后端改字段名时，解析器给不出周窗而它仍然报「有」，
+    /// 运行期据此告警，单测据此做无条件断言。递归是为了认得 {"remaining":{"remainingFraction":…}}
+    /// 这种解析器本来就支持的嵌套形态。局限：桶的 ID、显示名、窗口名全都不含 week 时它也认不出。
+    ///
+    /// 另一处与解析器的分叉：它看所有 Gemini 组，解析器只采纳 Gemini Models 组（或首个 Gemini 组）。
+    /// 周桶落在别的组时它报「有」而解析器合法地报「无」——运行期的 WARN 文案把这两种可能都写出来了。
+    static func looksLikeGeminiWeeklyPresent(_ summary: [String: Any]) -> Bool {
+        let root = (summary["response"] as? [String: Any]) ?? summary
+        guard let groups = root["groups"] as? [[String: Any]] else { return false }
+        for group in groups {
+            let name = ((group["displayName"] as? String) ?? "").lowercased()
+            guard name.contains("gemini"), !name.contains("argon") else { continue }
+            // 组自己的字符串属性（如 description）不看，只看桶这类子对象
+            for (_, value) in group {
+                if let dictionary = value as? [String: Any] {
+                    if subtreeHasNumericAndWeek(dictionary) { return true }
+                } else if let array = value as? [Any] {
+                    for item in array {
+                        if let dictionary = item as? [String: Any], subtreeHasNumericAndWeek(dictionary) { return true }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func subtreeHasNumericAndWeek(_ node: Any) -> Bool {
+        let found = scanNumericAndWeek(node)
+        return found.hasNumeric && found.hasWeek
+    }
+
+    private static func scanNumericAndWeek(_ node: Any) -> (hasNumeric: Bool, hasWeek: Bool) {
+        // 先判 String 再判 NSNumber：字符串值不该因为长得像数字被当成数值
+        if let string = node as? String {
+            return (false, string.lowercased().contains("week"))
+        }
+        if let number = node as? NSNumber {
+            // 布尔在 Swift 里也能 cast 成 NSNumber，不算数值
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return (false, false) }
+            return (true, false)
+        }
+        if let dictionary = node as? [String: Any] {
+            var hasNumeric = false
+            var hasWeek = false
+            for (key, value) in dictionary {
+                if key.lowercased().contains("week") { hasWeek = true }
+                let child = scanNumericAndWeek(value)
+                hasNumeric = hasNumeric || child.hasNumeric
+                hasWeek = hasWeek || child.hasWeek
+            }
+            return (hasNumeric, hasWeek)
+        }
+        if let array = node as? [Any] {
+            var hasNumeric = false
+            var hasWeek = false
+            for item in array {
+                let child = scanNumericAndWeek(item)
+                hasNumeric = hasNumeric || child.hasNumeric
+                hasWeek = hasWeek || child.hasWeek
+            }
+            return (hasNumeric, hasWeek)
+        }
+        return (false, false)
     }
 
     /// 从 retrieveUserQuotaSummary 响应里挑 Gemini 组并映射成 weekly/5h 窗口，同时提取 Gemini 4 Argon 额度。
@@ -1332,29 +1916,6 @@ public actor GeminiService {
         }
 
         return (fiveHour, weekly, scopedWeekly)
-    }
-
-    /// Loops the quota endpoints, first successful response wins. 供响应形状与端点无关的
-    /// 调用（fetchAvailableModels）使用；分组集依赖端点的 retrieveUserQuotaSummary
-    /// 必须走 fetchAntigravityQuota 的逐端点解析。
-    private func postCloudCode(accessToken: String, path: String) async throws -> [String: Any] {
-        var lastError: Error?
-        for base in orderedCloudCodeEndpoints {
-            try Task.checkCancellation()
-            do {
-                return try await postCloudCodeOnce(accessToken: accessToken, path: path, base: base)
-            } catch is QuotaAuthError {
-                throw QuotaAuthError()
-            } catch {
-                if Self.isCancellation(error) { throw CancellationError() }
-                lastError = error
-                continue
-            }
-        }
-        if let lastError = lastError {
-            throw lastError
-        }
-        throw URLError(.badServerResponse)
     }
 
     /// Single-base POST to a Cloud Code quota endpoint.
@@ -1432,10 +1993,11 @@ public actor GeminiService {
         return (window, isWeekly)
     }
 
-    /// Fallback via fetchAvailableModels: aggregates the most-constrained gemini model into a 5h window.
-    private func fetchAntigravityModelsFallback(accessToken: String) async throws -> (TokenWindow?, TokenWindow?) {
-        let response = try await postCloudCode(accessToken: accessToken, path: "/v1internal:fetchAvailableModels")
-        guard let models = response["models"] as? [String: Any] else { return (nil, nil) }
+    /// fetchAvailableModels 的按模型回退：取 gemini* 模型里最紧的 quotaInfo，造一个 5 小时窗。周窗恒为 nil。
+    /// 2026-12-05 实测这个接口的 quotaInfo 只有 remainingFraction 与 resetTime 两个字段，是 5 小时口径，
+    /// 整个响应里没有周额度可取——所以走到这里的轮次一定缺周额度，由 fetchAntigravityQuotaOutcome 留痕。
+    static func parseAntigravityModelsFallback(_ response: [String: Any]) -> TokenWindow? {
+        guard let models = response["models"] as? [String: Any] else { return nil }
 
         var minRemaining: Double?
         var reset: Date?
@@ -1450,13 +2012,13 @@ public actor GeminiService {
                 reset = Self.parseServerDate(quota["resetTime"])
             }
         }
-        guard let remaining = minRemaining else { return (nil, nil) }
+        guard let remaining = minRemaining else { return nil }
 
         let span: TimeInterval = 5 * 3600
         var end = reset ?? Date().addingTimeInterval(span)
         while end <= Date() { end = end.addingTimeInterval(span) }
 
-        let window = TokenWindow(
+        return TokenWindow(
             title: .fiveHour,
             usedPercentage: min(max((1.0 - remaining) * 100.0, 0.0), 100.0),
             startTime: end.addingTimeInterval(-span),
@@ -1464,7 +2026,6 @@ public actor GeminiService {
             unit: "%",
             isIdle: remaining >= 0.999
         )
-        return (window, nil)
     }
 
     private func fetchUserInfo(token: String) async -> String? {

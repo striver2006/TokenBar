@@ -158,6 +158,18 @@ public struct ProviderCardView: View {
                     .foregroundColor(.secondary)
                 }
 
+                if let weeklyUnavailableNote = quota.weeklyUnavailableNote() {
+                    // 本轮刷新成功但数据不全（如 Gemini 周额度暂不可用）：状态点保持绿色，只在末尾加一行橙色小字
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 9))
+                        Text(weeklyUnavailableNote)
+                            .font(.system(size: 10))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.orange)
+                }
+
                 if quota.hadRefreshError {
                     // 本轮刷新失败但旧数据仍可参考：末尾叠一行小字提示，不打断余额展示
                     HStack(spacing: 4) {

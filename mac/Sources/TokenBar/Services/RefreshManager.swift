@@ -1172,6 +1172,8 @@ public final class RefreshManager: ObservableObject {
                 quota.fiveHourWindow = res.fiveHour
                 quota.weeklyWindow = res.weekly
                 quota.scopedWeeklyWindow = nil
+                // API Key 路径与周额度无关：从 OAuth 切过来后不能残留旧提示
+                quota.isWeeklyQuotaUnavailable = false
                 quota.isAuthorized = true
                 quota.hadRefreshError = false
                 quota.accountInfo = res.account
@@ -1209,6 +1211,7 @@ public final class RefreshManager: ObservableObject {
             quota.fiveHourWindow = res.fiveHour
             quota.weeklyWindow = res.weekly
             quota.scopedWeeklyWindow = res.scopedWeekly
+            quota.isWeeklyQuotaUnavailable = res.weeklyUnavailable
             quota.isAuthorized = true
             quota.hadRefreshError = false
             if let acc = res.account { quota.accountInfo = acc }

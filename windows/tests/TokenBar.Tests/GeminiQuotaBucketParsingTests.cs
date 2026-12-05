@@ -249,5 +249,72 @@ namespace TokenBar.Tests
             Assert.Equal(WindowTitleKind.Custom, scopedWeekly.Title.Kind);
             Assert.Equal("Gemini 4 Argon", scopedWeekly.Title.Argument);
         }
+
+        // ---- R2：真实响应含周额度时必须解析出周窗（无条件断言） ----
+        // fixture 见 GeminiQuotaFixtures（GeminiQuotaRemoteChainTests.cs）
+
+        [Fact]
+        public void RealSummaryWithGeminiWeekly_AlwaysParsesWeeklyWindow_R2()
+        {
+            // 先自检 fixture，防止用例失去意义；随后是无条件断言，没有「解析不出就跳过」的分支
+            Assert.True(GeminiService.LooksLikeGeminiWeeklyPresent(GeminiQuotaFixtures.RealSummaryWithGeminiGroup),
+                "fixture 自检失败：真实响应里应当看得出周额度");
+
+            var (fiveHour, weekly, _) = GeminiService.ParseGeminiGroupWindows(GeminiQuotaFixtures.RealSummaryWithGeminiGroup);
+
+            Assert.NotNull(fiveHour);
+            Assert.NotNull(weekly);
+            Assert.Equal(WindowTitleKind.Weekly, weekly!.Title.Kind);
+            Assert.Equal(37.900, weekly.UsedPercentage, 3);
+            Assert.Equal(3.589, fiveHour!.UsedPercentage, 3);
+        }
+
+        [Theory]
+        [InlineData(GeminiQuotaFixtures.SyntheticRenamedWeeklyWindowKind)]
+        [InlineData(GeminiQuotaFixtures.SyntheticRenamedWeeklyGemini7d)]
+        public void WeeklyDetector_IsIndependentOfBucketFieldNames(string renamedWeeklySummary)
+        {
+            // 解析器认的是 window / bucketId / displayName 与 remainingFraction，这里一个都没对上
+            var (_, weekly, _) = GeminiService.ParseGeminiGroupWindows(renamedWeeklySummary);
+            Assert.Null(weekly);
+            Assert.True(GeminiService.LooksLikeGeminiWeeklyPresent(renamedWeeklySummary));
+
+            // 真实-无组响应：没有 Gemini 组，判据为假
+            Assert.False(GeminiService.LooksLikeGeminiWeeklyPresent(GeminiQuotaFixtures.RealSummaryWithoutGeminiGroup));
+        }
+
+        [Fact]
+        public void WeeklyDetector_RecursesIntoNestedRemaining()
+        {
+            // 嵌套形态解析器本来就认：判据若不递归子树，会报「没有」而解析器给得出周窗，运行期自检就成了假的
+            var (_, weekly, _) = GeminiService.ParseGeminiGroupWindows(GeminiQuotaFixtures.SyntheticNestedRemaining);
+
+            Assert.NotNull(weekly);
+            Assert.Equal(37.900, weekly!.UsedPercentage, 3);
+            Assert.True(GeminiService.LooksLikeGeminiWeeklyPresent(GeminiQuotaFixtures.SyntheticNestedRemaining));
+        }
+
+        [Fact]
+        public void DetectorAndParserAgreeOnRealCapturedResponses()
+        {
+            // 第三份是合成的：只有 Argon 组，scoped 窗口有、周窗没有，判据同样为假
+            const string argonOnly =
+                "{\"groups\":[{\"displayName\":\"Gemini 4 Argon\",\"buckets\":[{\"window\":\"weekly\",\"remainingFraction\":0.2859,\"resetTime\":\"2030-01-01T00:00:00Z\"}]}]}";
+
+            foreach (var summary in new[]
+                     {
+                         GeminiQuotaFixtures.RealSummaryWithGeminiGroup,
+                         GeminiQuotaFixtures.RealSummaryWithoutGeminiGroup,
+                         argonOnly,
+                     })
+            {
+                var (_, weekly, _) = GeminiService.ParseGeminiGroupWindows(summary);
+                Assert.Equal(GeminiService.LooksLikeGeminiWeeklyPresent(summary), weekly != null);
+            }
+
+            var (_, argonWeekly, argonScoped) = GeminiService.ParseGeminiGroupWindows(argonOnly);
+            Assert.Null(argonWeekly);
+            Assert.NotNull(argonScoped);
+        }
     }
 }

@@ -55,6 +55,7 @@ public enum I18nKey: String, CaseIterable {
     case timeMinutes
     case localCacheNote
     case localCacheNoteNoTime
+    case geminiWeeklyUnavailable
     case ageJustNow
     case ageMinutesAgo
     case ageHoursAgo
@@ -426,6 +427,8 @@ public final class LocalizationManager: ObservableObject {
             return isZh ? "来自 Claude Code 本地缓存 · %@" : "From Claude Code local cache · %@"
         case .localCacheNoteNoTime:
             return isZh ? "来自 Claude Code 本地缓存" : "From Claude Code local cache"
+        case .geminiWeeklyUnavailable:
+            return isZh ? "周额度暂不可用" : "Weekly quota unavailable"
         case .ageJustNow:
             return isZh ? "刚刚" : "just now"
         case .ageMinutesAgo:

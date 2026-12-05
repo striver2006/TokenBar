@@ -243,6 +243,12 @@ namespace TokenBar.Models
         public bool IsFromLocalCache { get; set; }
         // 本地缓存自身的抓取时间（Claude：fetchedAtMs，本地时刻）；缓存里没有时间戳时为 null
         public DateTime? LocalCacheFetchedAt { get; set; }
+        // 本轮刷新成功但没拿到周额度（WeeklyWindow 为 null）：数据不全，卡片据此加一行「周额度暂不可用」，
+        // 免得「只有 5 小时窗」的结果冒充完整结果。目前只有 Gemini 会置位。只存语义状态，
+        // 文案在渲染期按当前语言取（与 IsFromLocalCache 同一思路）。与 mac 端 isWeeklyQuotaUnavailable 同名。
+        // 这里指的是账户级的周窗（Gemini Models 组）；按模型圈定的 ScopedWeeklyWindow（如 Gemini 4 Argon）
+        // 是另一本账，可以在它缺失的同时存在——此时卡片同时显示 Argon 行与这行提示。
+        public bool IsWeeklyQuotaUnavailable { get; set; }
 
         /// <summary>
         /// 卡片末尾的数据来源小字（「来自 Claude Code 本地缓存 · 12 分钟前」）；实时数据返回 null。

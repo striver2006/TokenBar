@@ -982,6 +982,8 @@ namespace TokenBar.Services
                     quota.FiveHourWindow = fiveHour;
                     quota.WeeklyWindow = weekly;
                     quota.ScopedWeeklyWindow = null;
+                    // API Key 路径与周额度无关：从 OAuth 切过来后不能残留旧提示
+                    quota.IsWeeklyQuotaUnavailable = false;
                     quota.IsAuthorized = true;
                     quota.HadRefreshError = false;
                     quota.AccountInfo = account;
@@ -1012,12 +1014,13 @@ namespace TokenBar.Services
             // 2. OAuth Web Login / Local Credentials Fallback
             try
             {
-                var (fiveHour, weekly, scopedWeekly, account, usedRefreshToken) = await GeminiService.Instance.FetchQuotaAsync(
+                var (fiveHour, weekly, scopedWeekly, account, usedRefreshToken, weeklyUnavailable) = await GeminiService.Instance.FetchQuotaAsync(
                     Settings.GeminiToken, Settings.GeminiRefreshToken, ct);
                 if (IsStaleGeneration(generation, "gemini")) return;
                 quota.FiveHourWindow = fiveHour;
                 quota.WeeklyWindow = weekly;
                 quota.ScopedWeeklyWindow = scopedWeekly;
+                quota.IsWeeklyQuotaUnavailable = weeklyUnavailable;
                 quota.IsAuthorized = true;
                 quota.HadRefreshError = false;
                 if (account != null) quota.AccountInfo = account;

@@ -115,9 +115,11 @@ namespace TokenBar.Services
             }
         }
 
-        // 配额后端按 User-Agent 中的客户端版本选择返回分组（2026-10 本机同凭证对照实测）：
-        // 裸 "antigravity" 只回 Claude/GPT 组，带官方 2.25.0 协议版本才回 Gemini 的
-        // weekly/5h 两组桶；裸 UA 会静默退到只产 5h 窗口的模型回退——「没有周额度」的根因。
+        // 配额后端曾按 User-Agent 中的客户端版本选择返回分组（2026-10 本机同凭证对照实测：裸 "antigravity"
+        // 只回 Claude/GPT 组，带官方 2.25.0 协议版本才回 Gemini 的 weekly/5h 两组桶）。
+        // 2026-12-05 同凭据复测：2.25.0、2.38.0、裸 UA 三者的返回逐字节相同，都不含 Gemini 组——版本号
+        // 已不是判别条件，跟到当前官方版本也拿不回周额度。保留 2.25.0：没有证据表明别的值更好。
+        // 远程链路拿不到周额度时由 RemoteQuotaOutcome 标出（卡片提示 + WARN），不再静默。
         // 与 mac 端 GeminiService.cloudCodeUserAgent 同源；这是接口兼容版本，非应用版本。
         private const string CloudCodeUserAgent = "antigravity/2.25.0";
 
@@ -259,7 +261,8 @@ namespace TokenBar.Services
         /// <summary>一次登录流程中「授权 URL 用的 client」必须和「换 code 的 client」完全一致，否则 Google 拒收 code。</summary>
         private (string Id, string Secret)? _pendingLoginClient;
 
-        private sealed class QuotaAuthException : Exception
+        // internal 而非 private：单测要能造出它，验证「401/403 不换端点、直接上抛」
+        internal sealed class QuotaAuthException : Exception
         {
             public QuotaAuthException() : base("quota auth rejected") { }
         }
@@ -582,7 +585,87 @@ namespace TokenBar.Services
             return (fiveHour, weekly, accountDisplay);
         }
 
-        private static (int Port, string CsrfToken)? _cachedLocalServer;
+        // 缓存探针：上一轮命中的本地服务。第 2 轮起先试它，省掉进程扫描。
+        // 带着令牌来源与 lsVersion：走缓存的轮次也要能在命中日志里报出「令牌来源=…」。
+        // 用不可变引用类型而不是值元组：定时轮次与设置页「测试连接」会并发读写这个静态字段，
+        // 多字段的值元组赋值不是原子的，可能读到撕裂值；引用赋值是原子的。
+        private sealed record CachedLocalServer(int Port, string CsrfToken, CsrfTokenSource Source, string? LsVersion);
+
+        private static CachedLocalServer? _cachedLocalServer;
+
+        // 记住已经读过命令行的 language_server 进程（每个进程读一次，见 LanguageServerProcessTracker）。
+        // 实例字段：GeminiService 是单例普通类而非 actor，设置页「测试连接」会与定时轮次并发进入，
+        // 加锁在 tracker 内部。
+        private readonly LanguageServerProcessTracker _processTracker = new();
+
+        /// <summary>本地 language_server 的 CSRF token 从哪来。前两个与进程绑定，发现文件靠 pid 匹配，排在最后。</summary>
+        internal enum CsrfTokenSource { None, Argv, Environment, HubDiscovery }
+
+        // hub 发现文件（~/.gemini/antigravity/daemon/hub_*.json）的一条记录。文件名里的端口是 httpPort，
+        // 本地通道用的是 httpsPort，以文件内容为准。
+        internal readonly record struct HubDiscoveryEntry(
+            int Pid, int HttpsPort, int HttpPort, string? LsVersion, string? CsrfToken, DateTime LastWriteUtc);
+
+        /// <summary>本地通道一次命中的结果。Source 与 LsVersion 只进日志，不参与任何决策。</summary>
+        internal sealed record LocalChannelResult(
+            TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly,
+            IReadOnlyList<string> Warnings, CsrfTokenSource Source, string? LsVersion, bool FromCache);
+
+        private const string CsrfTokenFlag = "--csrf_token";
+        private const string CsrfTokenValuePattern = @"[A-Za-z0-9_\-]+";
+        private const string CloudCodeEndpointFlag = "--cloud_code_endpoint";
+        private const string CloudCodeEndpointValuePattern = @"https?://[^\s""]+";
+
+        /// <summary>
+        /// pid → (进程启动时刻, 命令行里的 CSRF token, --cloud_code_endpoint)。进程的命令行在它的生命周期内不变，
+        /// 而读一次要起一个 PowerShell（WMI），所以每个进程只读一次。所有方法在内部锁里读写。
+        /// </summary>
+        internal sealed class LanguageServerProcessTracker
+        {
+            private readonly object _gate = new();
+            private readonly Dictionary<int, (DateTime StartTimeUtc, string? ArgvToken, string? CloudCodeEndpoint)> _known = new();
+
+            /// <summary>这个 pid 的命令行是否已经读过。启动时刻读不到、或与记下的不同（pid 被复用），都算没读过。</summary>
+            public bool TryGetKnown(int pid, DateTime? startTimeUtc, out string? argvToken, out string? cloudCodeEndpoint)
+            {
+                argvToken = null;
+                cloudCodeEndpoint = null;
+                if (startTimeUtc == null) return false;
+                lock (_gate)
+                {
+                    if (!_known.TryGetValue(pid, out var known) || known.StartTimeUtc != startTimeUtc.Value) return false;
+                    argvToken = known.ArgvToken;
+                    cloudCodeEndpoint = known.CloudCodeEndpoint;
+                    return true;
+                }
+            }
+
+            /// <summary>
+            /// 记下读到的命令行，同时给出其中与我们有关的两项。启动时刻读不到、或命令行是空的，不记——
+            /// 下次仍然重读，免得一次空读让这个进程的端点永远跟不上。
+            /// </summary>
+            public bool Remember(int pid, DateTime? startTimeUtc, string? commandLine, out string? argvToken, out string? cloudCodeEndpoint)
+            {
+                argvToken = MatchCommandFlag(commandLine, CsrfTokenFlag, CsrfTokenValuePattern);
+                cloudCodeEndpoint = MatchCommandFlag(commandLine, CloudCodeEndpointFlag, CloudCodeEndpointValuePattern);
+                if (startTimeUtc == null || string.IsNullOrWhiteSpace(commandLine)) return false;
+                lock (_gate)
+                {
+                    _known[pid] = (startTimeUtc.Value, argvToken, cloudCodeEndpoint);
+                }
+                return true;
+            }
+
+            public void RetainOnly(IEnumerable<int> livePids)
+            {
+                lock (_gate)
+                {
+                    var live = new HashSet<int>(livePids);
+                    foreach (var pid in _known.Keys.Where(pid => !live.Contains(pid)).ToList())
+                        _known.Remove(pid);
+                }
+            }
+        }
 
         private static readonly HttpClientHandler _insecureHandler = new()
         {
@@ -596,117 +679,383 @@ namespace TokenBar.Services
         /// <summary>
         /// 探测本地运行的 Antigravity LanguageServer（Connect-RPC 端口）。
         /// 当用户运行 Antigravity IDE 时，本地 language_server 进程直接提供包含「Gemini 4 Argon」在内的全量实时额度。
+        /// 每轮留一行 INFO：命中带端口与令牌来源，未命中带原因。
         /// </summary>
-        private async Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly)> FetchLocalAntigravityQuotaAsync(CancellationToken ct = default)
+        private async Task<LocalChannelResult?> FetchLocalAntigravityQuotaAsync(CancellationToken ct = default)
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                // 1. 若有缓存的探针，先尝试一次快速请求
+                // 0. 若有缓存的探针，先尝试一次快速请求
                 if (_cachedLocalServer is { } cached)
                 {
-                    var cachedResult = await TryQueryLocalLanguageServerAsync(cached.Port, cached.CsrfToken, ct);
-                    if (cachedResult != null) return cachedResult.Value;
+                    var (cachedResult, _) = await TryQueryLocalLanguageServerAsync(cached.Port, cached.CsrfToken, ct);
+                    if (cachedResult != null)
+                    {
+                        Log.Info("provider", $"provider=gemini 本地通道命中：port={cached.Port}，令牌来源={DescribeTokenSource(cached.Source)}{DescribeLsVersion(cached.LsVersion)}（沿用缓存，{sw.ElapsedMilliseconds}ms）");
+                        return cachedResult with { Source = cached.Source, LsVersion = cached.LsVersion };
+                    }
                     _cachedLocalServer = null;
                 }
 
-                // 2. 查找是否有 language_server 进程
+                // 1. 查找是否有 language_server 进程
                 var procs = System.Diagnostics.Process.GetProcessesByName("language_server");
-                if (procs.Length == 0) return (null, null, null);
-
-                // 3. 扫描各 language_server 进程的命令行以获取 csrf_token 和监听端口
-                foreach (var proc in procs)
+                try
                 {
-                    try
+                    if (procs.Length == 0)
+                    {
+                        Log.Info("provider", $"provider=gemini 本地通道未命中：无 language_server 进程（{sw.ElapsedMilliseconds}ms）");
+                        return null;
+                    }
+
+                    // 2. hub 发现文件；顺手清掉已死 pid 的命令行缓存
+                    var hubEntries = ReadHubDiscoveryEntries(HubDiscoveryDirectory);
+                    var livePids = new HashSet<int>(procs.Select(p => p.Id));
+                    _processTracker.RetainOnly(livePids);
+
+                    // 3. 逐个进程取令牌与端口：令牌 命令行 > 环境变量 > 发现文件
+                    var reasons = new List<string>();
+                    foreach (var proc in procs)
                     {
                         var pid = proc.Id;
-                        var (csrfToken, ports, cloudCodeEndpoint) = GetWindowsProcessInfo(pid);
-                        // 官方客户端把额度后端钉在 --cloud_code_endpoint 上；探针查不通也要先记下，
-                        // 让远程链路跟着它走
+                        DateTime? startTimeUtc = null;
+                        try { startTimeUtc = proc.StartTime.ToUniversalTime(); } catch { }
+
+                        if (!_processTracker.TryGetKnown(pid, startTimeUtc, out var argvToken, out var cloudCodeEndpoint))
+                        {
+                            // 首次见到这个进程（或 pid 被复用）：读一次命令行。
+                            // 官方客户端把额度后端钉在 --cloud_code_endpoint 上；探针查不通也要先记下，
+                            // 让远程链路跟着它走。读不到只放弃这一轮的端点观察，不放弃这个进程：
+                            // 环境变量与 hub 发现文件两条令牌来源都不依赖命令行（也不 Remember，下一轮重读）
+                            try
+                            {
+                                _processTracker.Remember(pid, startTimeUtc, ReadProcessCommandLine(pid), out argvToken, out cloudCodeEndpoint);
+                            }
+                            catch (Exception ex)
+                            {
+                                argvToken = null;
+                                cloudCodeEndpoint = null;
+                                reasons.Add($"pid {pid} 读命令行失败（{ex.GetType().Name}）");
+                            }
+                        }
                         if (!string.IsNullOrEmpty(cloudCodeEndpoint)) NoteOfficialCloudCodeEndpoint(cloudCodeEndpoint);
-                        if (string.IsNullOrEmpty(csrfToken) || ports.Count == 0) continue;
+
+                        string? environmentToken = null;
+                        if (string.IsNullOrWhiteSpace(argvToken))
+                        {
+                            try { environmentToken = ReadProcessEnvironmentVariable(pid, LanguageServerCsrfEnvironmentKey); }
+                            catch { }
+                        }
+
+                        var hubEntry = SelectHubDiscoveryEntry(hubEntries, pid, livePids.Contains);
+                        var (csrfToken, source) = ResolveCsrfToken(argvToken, environmentToken, hubEntry);
+                        if (csrfToken == null)
+                        {
+                            reasons.Add($"pid {pid} 取不到令牌");
+                            continue;
+                        }
+
+                        // 令牌来自发现文件：端口直接用它的 httpsPort，不跑 netstat；否则照旧找监听端口
+                        var ports = ResolvePorts(source, Array.Empty<int>(), hubEntry);
+                        if (ports.Count == 0) ports = ResolvePorts(source, ListListeningPorts(pid), hubEntry);
+                        if (ports.Count == 0)
+                        {
+                            reasons.Add($"pid {pid} 没有监听端口");
+                            continue;
+                        }
 
                         foreach (var port in ports)
                         {
-                            var result = await TryQueryLocalLanguageServerAsync(port, csrfToken, ct);
+                            var (result, missReason) = await TryQueryLocalLanguageServerAsync(port, csrfToken, ct);
                             if (result != null)
                             {
-                                _cachedLocalServer = (port, csrfToken);
-                                return result.Value;
+                                var lsVersion = source == CsrfTokenSource.HubDiscovery ? hubEntry?.LsVersion : null;
+                                _cachedLocalServer = new CachedLocalServer(port, csrfToken, source, lsVersion);
+                                Log.Info("provider", $"provider=gemini 本地通道命中：port={port}，令牌来源={DescribeTokenSource(source)}{DescribeLsVersion(lsVersion)}（{sw.ElapsedMilliseconds}ms）");
+                                return result with { Source = source, LsVersion = lsVersion };
                             }
+                            reasons.Add($"pid {pid} {missReason}");
                         }
+                        if (ct.IsCancellationRequested) return null;
                     }
-                    catch
-                    {
-                        // 忽略单个进程探测失败
-                    }
+
+                    Log.Info("provider", $"provider=gemini 本地通道未命中：{string.Join("；", reasons)}（{sw.ElapsedMilliseconds}ms）");
+                }
+                finally
+                {
+                    foreach (var proc in procs) proc.Dispose();
                 }
             }
             catch (Exception ex)
             {
                 Log.Debug("provider", $"本地 Antigravity LanguageServer 探测失败: {ex.Message}");
             }
-            return (null, null, null);
-        }
-
-        private static async Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly)?> TryQueryLocalLanguageServerAsync(int port, string csrfToken, CancellationToken ct)
-        {
-            try
-            {
-                var url = $"https://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
-                using var req = new HttpRequestMessage(HttpMethod.Post, url);
-                req.Headers.Add("x-codeium-csrf-token", csrfToken);
-                req.Content = new StringContent("{\"force_refresh\": true}", System.Text.Encoding.UTF8, "application/json");
-
-                using var resp = await _localLanguageServerClient.SendAsync(req, ct);
-                if (!resp.IsSuccessStatusCode) return null;
-                var body = await resp.Content.ReadAsStringAsync(ct);
-                var windows = ParseGeminiGroupWindows(body);
-                if (windows.FiveHour != null || windows.Weekly != null || windows.ScopedWeekly != null)
-                {
-                    return windows;
-                }
-            }
-            catch
-            {
-                // 连接失败或超时
-            }
             return null;
         }
 
-        /// <summary>
-        /// 取 language_server 进程的 CSRF token、监听端口与额度端点。
-        /// CSRF token 有两种来源：旧版 LS 的 --csrf_token（命令行），新版 LS 的环境变量
-        /// ANTIGRAVITY_SERVER_CSRF_TOKEN（命令行不再带令牌）。两种都要认，否则 IDE 一升级
-        /// 快速通道就静默失效。
-        /// </summary>
-        private static (string? CsrfToken, List<int> Ports, string? CloudCodeEndpoint) GetWindowsProcessInfo(int pid)
-        {
-            string? csrfToken = null;
-            var ports = new List<int>();
+        private static string LocalLanguageServerUrl(int port) =>
+            $"https://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
 
-            // 1. 获取命令行：--cloud_code_endpoint 与旧版 --csrf_token
-            string? cloudCodeEndpoint;
+        /// <summary>
+        /// 向本地 language_server 查一次额度的生产包装：接上真实的 HTTP。返回 (结果, 未命中时的原因)。
+        /// 非 2xx、连接失败、调用方取消都按未命中处理，不上抛（现状如此；取消后的远程请求会被同一个 ct 取消）。
+        /// </summary>
+        private async Task<(LocalChannelResult? Result, string MissReason)> TryQueryLocalLanguageServerAsync(int port, string csrfToken, CancellationToken ct)
+        {
+            var miss = "查询无窗口";
             try
             {
-                var cmdLine = ReadProcessCommandLine(pid);
-                cloudCodeEndpoint = MatchCommandFlag(cmdLine, "--cloud_code_endpoint", @"https?://[^\s""]+");
-                csrfToken = MatchCommandFlag(cmdLine, "--csrf_token", @"[A-Za-z0-9_\-]+");
+                var core = await QueryLocalLanguageServerAsync(port, csrfToken, async (body, token) =>
+                {
+                    // 每次请求都从「查询无窗口」起算：强制刷新超时后改读缓存时，别把上一下的「查询超时」带下来
+                    miss = "查询无窗口";
+                    using var req = new HttpRequestMessage(HttpMethod.Post, LocalLanguageServerUrl(port));
+                    req.Headers.Add("x-codeium-csrf-token", csrfToken);
+                    req.Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
+
+                    try
+                    {
+                        using var resp = await _localLanguageServerClient.SendAsync(req, token);
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            miss = $"查询非 2xx（HTTP {(int)resp.StatusCode}）";
+                            return null;
+                        }
+                        return await resp.Content.ReadAsStringAsync(token);
+                    }
+                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    {
+                        // HttpClient.Timeout 到点：交给核心改读缓存；这里先记下原因，读缓存也超时时别报成「查询无窗口」
+                        miss = "查询超时";
+                        throw;
+                    }
+                    catch (HttpRequestException ex)
+                    {
+                        miss = $"查询失败（{ex.GetType().Name}）";
+                        throw;
+                    }
+                }, ct, reason => miss = reason);
+                if (core == null) return (null, miss);
+
+                var (fiveHour, weekly, scopedWeekly, warnings, fromCache) = core.Value;
+                if (fromCache)
+                    Log.Info("provider", $"provider=gemini 本地通道：port={port} 强制刷新超时，改读 language_server 的缓存后命中");
+                // Source 与 LsVersion 由调用方按这一轮的取值过程补上
+                return (new LocalChannelResult(fiveHour, weekly, scopedWeekly, warnings, CsrfTokenSource.None, null, fromCache), "");
             }
-            catch
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                cloudCodeEndpoint = null;
+                return (null, "调用已取消");
             }
-
-            // 2. 新版 LS 的令牌只在环境变量里
-            if (string.IsNullOrEmpty(csrfToken))
+            catch (Exception ex)
             {
-                try { csrfToken = ReadProcessEnvironmentVariable(pid, LanguageServerCsrfEnvironmentKey); }
-                catch { }
+                return (null, $"查询失败（{ex.GetType().Name}）");
+            }
+        }
+
+        /// <summary>
+        /// 向本地 language_server 查一次额度：先发 force_refresh: true；仅当这一下超时（调用方没有取消）时，
+        /// 改发 force_refresh: false 读它自己的缓存——强制刷新要向 Google 现取，偶尔超过 2 秒，
+        /// 这时退到远程链路反而更慢、更不全。其它失败（非 2xx、连接失败、调用方取消）不重试。
+        /// 响应与远程链路过同一个解析器，也跑同一个判据自检：判据说有周额度而解析不出，随结果带一行 WARN。
+        /// </summary>
+        /// <param name="post">发请求体，返回响应体；非 2xx / 连接失败返回 null；超时抛 OperationCanceledException（调用方的 ct 未取消）</param>
+        /// <param name="noteMiss">未命中原因的回调，只进日志，说法与 mac 的 queryLanguageServerQuotaWithReason 对齐。
+        /// 只报核心自己知道的几种：令牌为空白 / 查询超时，读缓存也失败 / 响应不是 JSON；
+        /// 非 2xx、连接失败、单次超时由 post 那一侧记，「查询无窗口」是调用方的默认值</param>
+        internal static async Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly,
+            IReadOnlyList<string> Warnings, bool FromCache)?>
+            QueryLocalLanguageServerAsync(int port, string csrfToken,
+                Func<string, CancellationToken, Task<string?>> post, CancellationToken ct, Action<string>? noteMiss = null)
+        {
+            if (string.IsNullOrWhiteSpace(csrfToken))
+            {
+                noteMiss?.Invoke("令牌为空白");
+                return null;
             }
 
-            if (string.IsNullOrEmpty(csrfToken)) return (null, ports, cloudCodeEndpoint);
+            string? body;
+            var fromCache = false;
+            try
+            {
+                body = await post("{\"force_refresh\": true}", ct);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    body = await post("{\"force_refresh\": false}", ct);
+                    fromCache = true;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    noteMiss?.Invoke("查询超时，读缓存也失败");
+                    return null;   // 读缓存也超时：算未命中
+                }
+                catch (HttpRequestException)
+                {
+                    noteMiss?.Invoke("查询超时，读缓存也失败");
+                    return null;
+                }
+            }
+            catch (HttpRequestException)
+            {
+                return null;
+            }
+            if (body == null) return null;
 
-            // 2. 获取该 PID 监听的 TCP 端口
+            (TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly) windows;
+            try
+            {
+                windows = ParseGeminiGroupWindows(body);
+            }
+            catch (JsonException)
+            {
+                noteMiss?.Invoke("响应不是 JSON");
+                return null;
+            }
+            if (windows.FiveHour == null && windows.Weekly == null && windows.ScopedWeekly == null) return null;
+
+            var warnings = new List<string>();
+            if (windows.Weekly == null && LooksLikeGeminiWeeklyPresent(body))
+                warnings.Add($"gemini 本地 language_server（port={port}）的响应含周额度特征，但采纳的组里解析不出周桶（桶字段名可能已变，或周桶在别的组里）：groups=[{DescribeSummaryGroups(body)}]");
+            return (windows.FiveHour, windows.Weekly, windows.ScopedWeekly, warnings, fromCache);
+        }
+
+        /// <summary>hub 发现文件所在目录：~/.gemini/antigravity/daemon。</summary>
+        internal static string HubDiscoveryDirectory => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity", "daemon");
+
+        /// <summary>
+        /// 解析一份 hub 发现文件。pid 为正、httpsPort 在 1～65535、csrfToken 非空白才算有效，否则返回 null；
+        /// httpPort 与 lsVersion 可缺。
+        /// </summary>
+        internal static HubDiscoveryEntry? ParseHubDiscoveryJson(string json, DateTime lastWriteUtc)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object
+                    || !TryReadInt(root, "pid", out var pid) || pid <= 0
+                    || !TryReadInt(root, "httpsPort", out var httpsPort) || httpsPort < 1 || httpsPort > 65535
+                    || !root.TryGetProperty("csrfToken", out var tokenElement) || tokenElement.ValueKind != JsonValueKind.String)
+                    return null;
+
+                var csrfToken = tokenElement.GetString();
+                if (string.IsNullOrWhiteSpace(csrfToken)) return null;
+
+                TryReadInt(root, "httpPort", out var httpPort);
+                string? lsVersion = root.TryGetProperty("lsVersion", out var versionElement) && versionElement.ValueKind == JsonValueKind.String
+                    ? versionElement.GetString()
+                    : null;
+                return new HubDiscoveryEntry(pid, httpsPort, httpPort, lsVersion, csrfToken, lastWriteUtc);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>只认 JSON 数值（且须为整数）。pid、端口写成字符串的文件按无效处理，与 mac 端 jsonInt 同口径。</summary>
+        private static bool TryReadInt(JsonElement parent, string name, out int value)
+        {
+            value = 0;
+            return parent.TryGetProperty(name, out var element)
+                && element.ValueKind == JsonValueKind.Number
+                && element.TryGetInt32(out value);
+        }
+
+        /// <summary>读 dir 下全部 hub_*.json。单个文件损坏或读不了就跳过；目录不存在返回空。</summary>
+        internal static IReadOnlyList<HubDiscoveryEntry> ReadHubDiscoveryEntries(string dir)
+        {
+            var entries = new List<HubDiscoveryEntry>();
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(dir, "hub_*.json");
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("provider", $"读取 hub 发现目录失败: {ex.Message}");
+                return entries;
+            }
+
+            foreach (var file in files)
+            {
+                try
+                {
+                    var entry = ParseHubDiscoveryJson(File.ReadAllText(file), File.GetLastWriteTimeUtc(file));
+                    if (entry != null) entries.Add(entry.Value);
+                }
+                catch (Exception ex)
+                {
+                    // 被占用、刚被删掉、读到一半：跳过这一份
+                    Log.Debug("provider", $"跳过读不了的 hub 发现文件 {Path.GetFileName(file)}: {ex.GetType().Name}");
+                }
+            }
+            return entries;
+        }
+
+        /// <summary>
+        /// 从发现记录里挑出可用于 pid 的那一条。isLiveLanguageServer 给出「当前存活且进程名是 language_server」的 pid 集合：
+        /// 发现文件靠 pid 匹配，而 pid 会被别的进程复用（本机 81 份文件里 7 个 pid 存活、只有 1 个真是 language_server），
+        /// 所以 pid 不在那个集合里就不选。同一个 pid 有多份文件时取修改时间最新的。
+        /// </summary>
+        internal static HubDiscoveryEntry? SelectHubDiscoveryEntry(
+            IEnumerable<HubDiscoveryEntry> entries, int pid, Func<int, bool> isLiveLanguageServer)
+        {
+            if (!isLiveLanguageServer(pid)) return null;
+
+            HubDiscoveryEntry? newest = null;
+            foreach (var entry in entries)
+            {
+                if (entry.Pid != pid) continue;
+                if (string.IsNullOrWhiteSpace(entry.CsrfToken) || entry.HttpsPort < 1 || entry.HttpsPort > 65535) continue;
+                if (newest == null || entry.LastWriteUtc > newest.Value.LastWriteUtc) newest = entry;
+            }
+            return newest;
+        }
+
+        /// <summary>
+        /// CSRF token 的来源优先级：命令行 --csrf_token &gt; 环境变量 ANTIGRAVITY_SERVER_CSRF_TOKEN &gt; hub 发现文件。
+        /// 前两个与进程绑定，发现文件靠 pid 匹配（pid 可能被复用），所以排最后；旧版本客户端的行为不变。
+        /// 有效性一律按非空白判定：环境变量取到的是空串而不是 null 时，不能挡住发现文件。
+        /// </summary>
+        internal static (string? Token, CsrfTokenSource Source) ResolveCsrfToken(
+            string? argvToken, string? environmentToken, HubDiscoveryEntry? hubEntry)
+        {
+            if (!string.IsNullOrWhiteSpace(argvToken)) return (argvToken, CsrfTokenSource.Argv);
+            if (!string.IsNullOrWhiteSpace(environmentToken)) return (environmentToken, CsrfTokenSource.Environment);
+            if (hubEntry != null && !string.IsNullOrWhiteSpace(hubEntry.Value.CsrfToken))
+                return (hubEntry.Value.CsrfToken, CsrfTokenSource.HubDiscovery);
+            return (null, CsrfTokenSource.None);
+        }
+
+        /// <summary>令牌来自发现文件时端口就是它的 httpsPort（不再跑 netstat）；否则用枚举到的监听端口。</summary>
+        internal static IReadOnlyList<int> ResolvePorts(
+            CsrfTokenSource source, IReadOnlyList<int> listeningPorts, HubDiscoveryEntry? hubEntry)
+        {
+            if (source != CsrfTokenSource.HubDiscovery) return listeningPorts;
+            var port = hubEntry?.HttpsPort ?? 0;
+            return port >= 1 && port <= 65535 ? new[] { port } : Array.Empty<int>();
+        }
+
+        internal static string DescribeTokenSource(CsrfTokenSource source) => source switch
+        {
+            CsrfTokenSource.Argv => "argv",
+            CsrfTokenSource.Environment => "环境变量",
+            CsrfTokenSource.HubDiscovery => "hub 发现文件",
+            _ => "无",
+        };
+
+        // lsVersion 只进日志（「令牌来源=hub 发现文件，lsVersion=2.38.0」），不参与任何决策
+        private static string DescribeLsVersion(string? lsVersion) => string.IsNullOrEmpty(lsVersion) ? "" : $"，lsVersion={lsVersion}";
+
+        /// <summary>netstat -ano 里该 pid 监听的 TCP 端口。令牌来自命令行或环境变量时用它找 Connect-RPC 端口。</summary>
+        private static List<int> ListListeningPorts(int pid)
+        {
+            var ports = new List<int>();
             try
             {
                 using var p = new System.Diagnostics.Process();
@@ -737,8 +1086,7 @@ namespace TokenBar.Services
                 }
             }
             catch { }
-
-            return (csrfToken, ports, cloudCodeEndpoint);
+            return ports;
         }
 
         private static string ReadProcessCommandLine(int pid)
@@ -905,18 +1253,21 @@ namespace TokenBar.Services
         /// 返回值带上本轮用到的 refresh_token，调用方据此落快照；自有路径恒为 null
         /// （自有 token 已在自己的凭据条目里，交出去只会覆盖掉 Antigravity 的快照）。
         /// </summary>
-        public async Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly, string? Account, string? RefreshToken)> FetchQuotaAsync(
+        /// <returns>末尾的 WeeklyUnavailable：这一轮没拿到周额度（返回的周窗为 null），不分数据来自本地通道还是远程链路。
+        /// 调用方据此在卡片上提示，免得「只有 5 小时窗」的结果冒充完整结果。</returns>
+        public async Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly, string? Account, string? RefreshToken, bool WeeklyUnavailable)> FetchQuotaAsync(
             string? token, string? storedRefreshToken = null, CancellationToken ct = default)
         {
             // 优先尝试本地正在运行的 Antigravity LanguageServer：
             // 当用户打开 Antigravity IDE 时，本地服务直接持有最全且权威的实时额度（含 Gemini 4 Argon），
             // 且无需消耗网络与令牌刷新，零延迟。
             var localQuota = await FetchLocalAntigravityQuotaAsync(ct);
-            if (localQuota.FiveHour != null || localQuota.Weekly != null || localQuota.ScopedWeekly != null)
+            if (localQuota != null)
             {
+                foreach (var line in localQuota.Warnings) Log.Warn("provider", line);
                 var localCfg = ReadLocalGeminiConfig(storedRefreshToken);
                 var acc = localCfg.Account ?? (LocalizationManager.Instance.IsChinese ? "Antigravity 本地" : "Antigravity Local");
-                return (localQuota.FiveHour, localQuota.Weekly, localQuota.ScopedWeekly, acc, localCfg.RefreshToken ?? storedRefreshToken);
+                return (localQuota.FiveHour, localQuota.Weekly, localQuota.ScopedWeekly, acc, localCfg.RefreshToken ?? storedRefreshToken, localQuota.Weekly == null);
             }
 
             var own = await LoadOwnRefreshTokenAsync();
@@ -924,7 +1275,8 @@ namespace TokenBar.Services
             {
                 try
                 {
-                    return await FetchQuotaWithOwnCredentialAsync(own!, ct);
+                    var (outcome, account) = await FetchQuotaWithOwnCredentialAsync(own!, ct);
+                    return (outcome.FiveHour, outcome.Weekly, outcome.ScopedWeekly, account, null, outcome.WeeklyMissing);
                 }
                 catch (GeminiCredentialException ex) when (ex.Stage == GeminiCredentialStage.OwnLoginRevoked)
                 {
@@ -971,21 +1323,21 @@ namespace TokenBar.Services
                 throw new GeminiCredentialException(GeminiCredentialStage.NoCredentials);
             }
 
-            var (fiveHour, weekly, scopedWeekly) = await FetchQuotaWithAuthRetryAsync(accessToken, refreshToken, ct);
+            var remote = await FetchQuotaWithAuthRetryAsync(accessToken, refreshToken, ct);
 
             if (string.IsNullOrEmpty(detectedAccount))
             {
                 detectedAccount = await FetchUserInfoAsync(accessToken, ct);
             }
 
-            return (fiveHour, weekly, scopedWeekly, detectedAccount ?? (LocalizationManager.Instance.IsChinese ? "Google 账号" : "Google Account"), refreshToken);
+            return (remote.FiveHour, remote.Weekly, remote.ScopedWeekly, detectedAccount ?? (LocalizationManager.Instance.IsChinese ? "Google 账号" : "Google Account"), refreshToken, remote.WeeklyMissing);
         }
 
         /// <summary>
         /// 自有登录凭证的完整路径：刷新 → 配额 → 账号。invalid_grant 抛 OwnLoginRevoked，
         /// 由 FetchQuotaAsync 捕获后清掉自有凭证并当场落到旧链路。
         /// </summary>
-        private async Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly, string? Account, string? RefreshToken)> FetchQuotaWithOwnCredentialAsync(string refreshToken, CancellationToken ct)
+        private async Task<(RemoteQuotaOutcome Outcome, string? Account)> FetchQuotaWithOwnCredentialAsync(string refreshToken, CancellationToken ct)
         {
             string accessToken;
             string? cached;
@@ -997,8 +1349,8 @@ namespace TokenBar.Services
 
             try
             {
-                var (fiveHour, weekly, scopedWeekly) = await FetchAntigravityQuotaCoreAsync(accessToken, ct);
-                return (fiveHour, weekly, scopedWeekly, await OwnAccountDisplayAsync(accessToken, ct), null);
+                var outcome = await FetchAntigravityQuotaCoreAsync(accessToken, ct);
+                return (outcome, await OwnAccountDisplayAsync(accessToken, ct));
             }
             catch (QuotaAuthException)
             {
@@ -1011,8 +1363,8 @@ namespace TokenBar.Services
                 var refreshed = await RequireRefreshedTokenAsync(refreshToken, GeminiCredentialStage.OwnLoginRevoked, ct);
                 try
                 {
-                    var (fiveHour, weekly, scopedWeekly) = await FetchAntigravityQuotaCoreAsync(refreshed, ct);
-                    return (fiveHour, weekly, scopedWeekly, await OwnAccountDisplayAsync(refreshed, ct), null);
+                    var outcome = await FetchAntigravityQuotaCoreAsync(refreshed, ct);
+                    return (outcome, await OwnAccountDisplayAsync(refreshed, ct));
                 }
                 catch (QuotaAuthException)
                 {
@@ -1034,7 +1386,7 @@ namespace TokenBar.Services
         }
 
         /// <summary>Fetches quota; on auth rejection refreshes the token (when possible) and retries once.</summary>
-        private async Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly)> FetchQuotaWithAuthRetryAsync(string accessToken, string? refreshToken, CancellationToken ct)
+        private async Task<RemoteQuotaOutcome> FetchQuotaWithAuthRetryAsync(string accessToken, string? refreshToken, CancellationToken ct)
         {
             try
             {
@@ -1613,36 +1965,136 @@ namespace TokenBar.Services
             }
         }
 
+        internal const string QuotaSummaryPath = "/v1internal:retrieveUserQuotaSummary";
+        internal const string AvailableModelsPath = "/v1internal:fetchAvailableModels";
+
+        /// <summary>
+        /// 远程链路一轮的结果。WeeklyMissing = 这一轮没拿到周额度（Weekly 为 null）；Warnings 是该打成 WARN 的行——
+        /// 核心不直接写日志，由调用方落盘，测试据此断言「退化必留痕」。
+        /// </summary>
+        internal sealed record RemoteQuotaOutcome(
+            TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly,
+            bool WeeklyMissing,
+            bool UsedModelFallback,
+            string Diagnostics,
+            IReadOnlyList<string> Warnings);
+
         /// <summary>
         /// Fetches the real Antigravity quota (same source as the IDE's usage panel) and maps the
         /// "Gemini Models" group's weekly / 5-hour buckets to TokenWindows, alongside any "Gemini 4 Argon" scoped quota bucket.
         /// Throws QuotaAuthException on 401/403 so the caller can refresh and retry.
         ///
-        /// 两个配额端点不能「第一个 2xx 就用」，逐个端点解析，直到某个响应里解析出 Gemini 组；
-        /// 全部没有再走按模型聚合的回退。此前 daily 排第一且首个 2xx 即返回，Gemini 组永远
-        /// 匹配不上，静默退化到只产 5h 窗口的回退——这正是「只有 5 小时额度、没有每周额度」
-        /// 那次线上问题的根因。
-        ///
-        /// 端点顺序必须是官方客户端在用的那个优先（OrderedCloudCodeQuotaBases）：两套后端各自记账，
-        /// 排错顺序时先命中的是另一套上恒为满额的 Gemini 桶，「Gemini 永远 100%」的根因。
+        /// 决策在 ResolveRemoteQuotaAsync（网络经委托注入，可用真实响应驱动）；这里只负责接上真实的 HTTP、
+        /// 把该打成 WARN 的行落日志、记一条带每端点诊断的 INFO。
         /// </summary>
-        private async Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly)> FetchAntigravityQuotaCoreAsync(string accessToken, CancellationToken ct)
+        private async Task<RemoteQuotaOutcome> FetchAntigravityQuotaCoreAsync(string accessToken, CancellationToken ct)
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var outcome = await ResolveRemoteQuotaAsync(OrderedCloudCodeQuotaBases,
+                (baseUrl, token) => PostCloudCodeOnceAsync(accessToken, QuotaSummaryPath, baseUrl, token),
+                (baseUrl, token) => PostCloudCodeOnceAsync(accessToken, AvailableModelsPath, baseUrl, token),
+                ct);
+            foreach (var line in outcome.Warnings) Log.Warn("provider", line);
+            Log.Info("provider", $"provider=gemini 远程链路 done in {sw.ElapsedMilliseconds}ms（模型回退={YesNo(outcome.UsedModelFallback)}，周窗缺失={YesNo(outcome.WeeklyMissing)}）{outcome.Diagnostics}");
+            return outcome;
+        }
+
+        /// <summary>
+        /// Gemini 远程链路的决策部分：逐端点取汇总、解析、必要时退到按模型回退。网络经委托注入，单测用真实响应驱动。
+        ///
+        /// 两个配额端点不能「第一个 2xx 就用」，逐个端点解析，直到某个响应里解析出 Gemini 组；全部没有再走按模型
+        /// 聚合的回退。此前 daily 排第一且首个 2xx 即返回，Gemini 组永远匹配不上，静默退化到只产 5h 窗口的回退。
+        ///
+        /// **端点级原子**：首个解析出目标窗口的端点被整体采纳，缺的槽位就空着，不从后面的端点补。两套后端各自记账，
+        /// 非首选端点上同名的 Gemini 桶可能恒为满额（v1.7.10 修的「永远 100%」），跨端点拼出来的窗口会在界面上
+        /// 冒充完整结果。首端点一个窗口都没有（或抛了非鉴权异常）时才继续问下一个端点。
+        ///
+        /// 端点顺序必须是官方客户端在用的那个优先（OrderedCloudCodeQuotaBases）。
+        /// </summary>
+        internal static async Task<RemoteQuotaOutcome> ResolveRemoteQuotaAsync(
+            IReadOnlyList<string> bases,
+            Func<string, CancellationToken, Task<string>> postSummary,
+            Func<string, CancellationToken, Task<string>> postModels,
+            CancellationToken ct)
+        {
+            var diagnostics = new List<string>();
+            var warnings = new List<string>();
             Exception? lastError = null;
             var sawSuccessfulSummary = false;
-            foreach (var baseUrl in OrderedCloudCodeQuotaBases)
+
+            foreach (var baseUrl in bases)
             {
+                var host = HostOf(baseUrl);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    var summaryBody = await PostCloudCodeOnceAsync(accessToken, "/v1internal:retrieveUserQuotaSummary", baseUrl, ct);
-                    sawSuccessfulSummary = true;
+                    var summaryBody = await postSummary(baseUrl, ct);
                     var (fiveHour, weekly, scopedWeekly) = ParseGeminiGroupWindows(summaryBody);
+                    // JSON 合法才算「拿到过汇总」：200 但内容不是 JSON 的响应按异常处理，不能触发模型回退
+                    sawSuccessfulSummary = true;
+                    var groups = DescribeSummaryGroups(summaryBody);
+                    diagnostics.Add($"{host}: 200 {sw.ElapsedMilliseconds}ms groups=[{groups}] 解析=5h:{YesNo(fiveHour != null)}, weekly:{YesNo(weekly != null)}, scoped:{YesNo(scopedWeekly != null)}");
+                    if (weekly == null && LooksLikeGeminiWeeklyPresent(summaryBody))
+                        warnings.Add($"gemini 端点 {host} 的响应含周额度特征，但采纳的组里解析不出周桶（桶字段名可能已变，或周桶在别的组里）：groups=[{groups}]");
+
                     if (fiveHour != null || weekly != null || scopedWeekly != null)
-                        return (fiveHour, weekly, scopedWeekly);
+                    {
+                        if (weekly == null)
+                        {
+                            // 周窗缺失指账户级的 Gemini 组周桶；按模型圈定的额度（如 Gemini 4 Argon）另计，可与缺失同时存在
+                            var cause = scopedWeekly != null
+                                ? $"端点 {host} 的响应里没有账户级的周桶（按模型圈定的额度另计）"
+                                : $"端点 {host} 的响应里没有可解析的周桶";
+                            warnings.Add($"gemini 远程链路退化：没拿到周额度。原因={cause}。各端点：{string.Join("；", diagnostics)}");
+                        }
+                        return new RemoteQuotaOutcome(fiveHour, weekly, scopedWeekly, weekly == null, false,
+                            string.Join("；", diagnostics), warnings);
+                    }
                 }
                 catch (QuotaAuthException)
                 {
                     // 401/403 是令牌级问题，换端点无意义——抛给上层走刷新重试
+                    throw;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // 只有调用方预算取消才需要立即中止。连接/请求超时同样以 OperationCanceledException
+                    // 抛出但与预算无关——落进下面的 catch，换下一个端点，而不是把整轮刷新判死
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    // 超时、连接失败、非 2xx、JSON 不合法：记下被吞掉的异常，继续下一个端点
+                    lastError = ex;
+                    diagnostics.Add($"{host}: 异常 {ex.GetType().Name}（已吞掉）{sw.ElapsedMilliseconds}ms");
+                }
+            }
+
+            if (!sawSuccessfulSummary)
+                throw lastError ?? new Exception("Antigravity request failed");
+
+            // Older/alternative response shape: fall back to per-model quota and aggregate the gemini family.
+            // 回退只产 5 小时窗，周窗恒为 null（fetchAvailableModels 的 quotaInfo 是 5 小时口径）——必须留痕。
+            warnings.Add($"gemini 远程链路退化：没拿到周额度。原因=各端点均无 Gemini 组，进入按模型回退。各端点：{string.Join("；", diagnostics)}");
+
+            // 回退逐端点、首个 2xx 即用（响应形状与端点无关的接口不必逐个解析）
+            TokenWindow? fallbackFiveHour = null;
+            string? modelsFrom = null;
+            var modelsMs = 0L;
+            foreach (var baseUrl in bases)
+            {
+                var host = HostOf(baseUrl);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    var modelsBody = await postModels(baseUrl, ct);
+                    fallbackFiveHour = ParseAntigravityModelsFallback(modelsBody);
+                    modelsFrom = host;
+                    modelsMs = sw.ElapsedMilliseconds;
+                    break;
+                }
+                catch (QuotaAuthException)
+                {
                     throw;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1652,20 +2104,175 @@ namespace TokenBar.Services
                 catch (Exception ex)
                 {
                     lastError = ex;
+                    diagnostics.Add($"{host}: fetchAvailableModels 异常 {ex.GetType().Name}（已吞掉）{sw.ElapsedMilliseconds}ms");
                 }
             }
-            if (!sawSuccessfulSummary)
-                throw lastError ?? new Exception("Antigravity request failed");
 
-            // Older/alternative response shape: fall back to per-model quota and aggregate the gemini family.
-            var (fbFiveHour, fbWeekly) = await FetchAntigravityModelsFallbackAsync(accessToken, ct);
-            if (fbFiveHour == null && fbWeekly == null)
+            if (modelsFrom == null)
+                throw lastError ?? new Exception("Antigravity request failed");
+            diagnostics.Add($"{modelsFrom}: fetchAvailableModels 200 {modelsMs}ms");
+            if (fallbackFiveHour == null)
             {
                 throw new Exception(LocalizationManager.Instance.IsChinese
                     ? "Antigravity 额度响应中未找到 Gemini 配额数据"
                     : "No Gemini quota data found in the Antigravity response");
             }
-            return (fbFiveHour, fbWeekly, null);
+            return new RemoteQuotaOutcome(fallbackFiveHour, null, null, true, true,
+                string.Join("；", diagnostics), warnings);
+        }
+
+        private static string HostOf(string baseUrl)
+        {
+            try { return new Uri(baseUrl).Host; }
+            catch { return baseUrl; }
+        }
+
+        private static string YesNo(bool value) => value ? "是" : "否";
+
+        /// <summary>
+        /// 把汇总响应压成一行，例如 <c>Claude and GPT models[3p-weekly=1, 3p-5h=1]</c>。只取组名、桶 ID（或 window）
+        /// 与 remainingFraction，供诊断日志使用；不含账号标识。响应不是合法 JSON 时返回占位符而不是抛异常。
+        /// </summary>
+        internal static string DescribeSummaryGroups(string summaryBody)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(summaryBody);
+                var root = QuotaSummaryRoot(doc.RootElement);
+                if (root.ValueKind != JsonValueKind.Object
+                    || !root.TryGetProperty("groups", out var groups)
+                    || groups.ValueKind != JsonValueKind.Array)
+                    return "<无 groups>";
+
+                var parts = new List<string>();
+                foreach (var group in groups.EnumerateArray())
+                {
+                    if (group.ValueKind != JsonValueKind.Object) continue;
+                    var name = group.TryGetProperty("displayName", out var n) && n.ValueKind == JsonValueKind.String
+                        ? n.GetString() ?? ""
+                        : "(未命名)";
+                    var buckets = new List<string>();
+                    if (group.TryGetProperty("buckets", out var bucketArray) && bucketArray.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var bucket in bucketArray.EnumerateArray())
+                        {
+                            if (bucket.ValueKind != JsonValueKind.Object) continue;
+                            var id = bucket.TryGetProperty("bucketId", out var bid) && bid.ValueKind == JsonValueKind.String ? bid.GetString()
+                                : bucket.TryGetProperty("window", out var w) && w.ValueKind == JsonValueKind.String ? w.GetString()
+                                : "?";
+                            var fraction = bucket.TryGetProperty("remainingFraction", out var rf) && rf.ValueKind == JsonValueKind.Number
+                                ? rf.GetDouble().ToString("0.####", CultureInfo.InvariantCulture)
+                                : "?";
+                            buckets.Add($"{id}={fraction}");
+                        }
+                    }
+                    parts.Add($"{name}[{string.Join(", ", buckets)}]");
+                }
+                return string.Join("; ", parts);
+            }
+            catch (JsonException)
+            {
+                return "<非 JSON>";
+            }
+        }
+
+        /// <summary>
+        /// 独立于解析器的判据：这份汇总响应里有没有 Gemini 的周额度。只看结构——名字含 gemini 且不含 argon 的组里，
+        /// 是否有一个子对象（桶，不看键名）的整棵子树同时含数值与含 "week" 的字符串（键或值）。
+        ///
+        /// 故意不复用 ParseQuotaBucket 认的那几个字段名：后端改字段名时，解析器给不出周窗而它仍然报「有」，
+        /// 运行期据此告警，单测据此做无条件断言。递归是为了认得 {"remaining":{"remainingFraction":…}}
+        /// 这种解析器本来就支持的嵌套形态。局限：桶的 ID、显示名、窗口名全都不含 week 时它也认不出。
+        ///
+        /// 另一处与解析器的分叉：它看所有 Gemini 组，解析器只采纳 Gemini Models 组（或首个 Gemini 组）。
+        /// 周桶落在别的组时它报「有」而解析器合法地报「无」——运行期的 WARN 文案把这两种可能都写出来了。
+        /// </summary>
+        internal static bool LooksLikeGeminiWeeklyPresent(string summaryBody)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(summaryBody);
+                var root = QuotaSummaryRoot(doc.RootElement);
+                if (root.ValueKind != JsonValueKind.Object
+                    || !root.TryGetProperty("groups", out var groups)
+                    || groups.ValueKind != JsonValueKind.Array)
+                    return false;
+
+                foreach (var group in groups.EnumerateArray())
+                {
+                    if (group.ValueKind != JsonValueKind.Object) continue;
+                    var name = group.TryGetProperty("displayName", out var n) && n.ValueKind == JsonValueKind.String
+                        ? (n.GetString() ?? "").ToLowerInvariant()
+                        : "";
+                    if (!name.Contains("gemini") || name.Contains("argon")) continue;
+
+                    // 组自己的字符串属性（如 description）不看，只看桶这类子对象
+                    foreach (var property in group.EnumerateObject())
+                    {
+                        if (property.Value.ValueKind == JsonValueKind.Object)
+                        {
+                            if (SubtreeHasNumericAndWeek(property.Value)) return true;
+                        }
+                        else if (property.Value.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var item in property.Value.EnumerateArray())
+                            {
+                                if (item.ValueKind == JsonValueKind.Object && SubtreeHasNumericAndWeek(item)) return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+            }
+            return false;
+        }
+
+        /// <summary>汇总响应的根：带 response 包装的取 response，否则就是文档根。</summary>
+        private static JsonElement QuotaSummaryRoot(JsonElement documentRoot) =>
+            documentRoot.ValueKind == JsonValueKind.Object
+            && documentRoot.TryGetProperty("response", out var resp)
+            && resp.ValueKind == JsonValueKind.Object ? resp : documentRoot;
+
+        private static bool SubtreeHasNumericAndWeek(JsonElement node)
+        {
+            var (hasNumeric, hasWeek) = Scan(node);
+            return hasNumeric && hasWeek;
+
+            static (bool HasNumeric, bool HasWeek) Scan(JsonElement element)
+            {
+                switch (element.ValueKind)
+                {
+                    case JsonValueKind.Number:
+                        return (true, false);
+                    case JsonValueKind.String:
+                        return (false, (element.GetString() ?? "").Contains("week", StringComparison.OrdinalIgnoreCase));
+                    case JsonValueKind.Object:
+                        var numeric = false;
+                        var week = false;
+                        foreach (var property in element.EnumerateObject())
+                        {
+                            if (property.Name.Contains("week", StringComparison.OrdinalIgnoreCase)) week = true;
+                            var (childNumeric, childWeek) = Scan(property.Value);
+                            numeric |= childNumeric;
+                            week |= childWeek;
+                        }
+                        return (numeric, week);
+                    case JsonValueKind.Array:
+                        var arrayNumeric = false;
+                        var arrayWeek = false;
+                        foreach (var item in element.EnumerateArray())
+                        {
+                            var (childNumeric, childWeek) = Scan(item);
+                            arrayNumeric |= childNumeric;
+                            arrayWeek |= childWeek;
+                        }
+                        return (arrayNumeric, arrayWeek);
+                    default:
+                        return (false, false);
+                }
+            }
         }
 
         /// <summary>
@@ -1786,41 +2393,6 @@ namespace TokenBar.Services
         }
 
         /// <summary>
-        /// Loops the quota endpoints, first successful response wins. 供响应形状与端点无关的
-        /// 调用（fetchAvailableModels）使用；分组集依赖端点的 retrieveUserQuotaSummary
-        /// 必须走 FetchAntigravityQuotaCoreAsync 的逐端点解析。
-        /// </summary>
-        private async Task<string> PostCloudCodeAsync(string accessToken, string path, CancellationToken ct)
-        {
-            Exception? lastEx = null;
-            foreach (var baseUrl in OrderedCloudCodeQuotaBases)
-            {
-                try
-                {
-                    return await PostCloudCodeOnceAsync(accessToken, path, baseUrl, ct);
-                }
-                catch (QuotaAuthException)
-                {
-                    throw;
-                }
-                // 只有调用方预算取消才需要立即中止（此时 ct.IsCancellationRequested 为真）。
-                // 连接/请求超时同样以 OperationCanceledException 形态抛出但与预算无关——
-                // 那只说明当前 base URL 连不上，应当继续试下一个，而不是把整轮刷新判死。
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    lastEx = ex;
-                }
-            }
-
-            if (lastEx != null) throw lastEx;
-            throw new Exception("Antigravity request failed");
-        }
-
-        /// <summary>
         /// Single-base POST to a Cloud Code quota endpoint.
         /// 401/403 抛 QuotaAuthException（令牌级问题，换端点救不了）；非 2xx 与解析失败抛
         /// 普通错误，由调用方决定是否换下一个端点。
@@ -1914,11 +2486,14 @@ namespace TokenBar.Services
             };
         }
 
-        /// <summary>Fallback via fetchAvailableModels: aggregates the most-constrained gemini model into a 5h window.</summary>
-        private async Task<(TokenWindow? FiveHour, TokenWindow? Weekly)> FetchAntigravityModelsFallbackAsync(string accessToken, CancellationToken ct)
+        /// <summary>
+        /// fetchAvailableModels 的按模型回退：取 gemini* 模型里最紧的 quotaInfo，造一个 5 小时窗。周窗恒为 null。
+        /// 2026-12-05 实测这个接口的 quotaInfo 只有 remainingFraction 与 resetTime 两个字段，是 5 小时口径，
+        /// 整个响应里没有周额度可取——所以走到这里的轮次一定缺周额度，由 ResolveRemoteQuotaAsync 留痕。
+        /// 响应不是合法 JSON 时抛 JsonException。
+        /// </summary>
+        internal static TokenWindow? ParseAntigravityModelsFallback(string modelsBody)
         {
-            var modelsBody = await PostCloudCodeAsync(accessToken, "/v1internal:fetchAvailableModels", ct);
-
             double? minRemaining = null;
             DateTime? reset = null;
             using var doc = JsonDocument.Parse(modelsBody);
@@ -1948,14 +2523,14 @@ namespace TokenBar.Services
             }
 
             if (minRemaining == null)
-                return (null, null);
+                return null;
 
             var span = TimeSpan.FromHours(5);
             var end = reset ?? DateTime.Now.Add(span);
             while (end <= DateTime.Now)
                 end = end.Add(span);
 
-            var window = new TokenWindow
+            return new TokenWindow
             {
                 Title = WindowTitle.FiveHour,
                 UsedPercentage = Math.Clamp((1.0 - minRemaining.Value) * 100.0, 0.0, 100.0),
@@ -1964,7 +2539,6 @@ namespace TokenBar.Services
                 Unit = "%",
                 IsIdle = minRemaining.Value >= 0.999
             };
-            return (window, null);
         }
 
         public async Task<string?> FetchUserInfoAsync(string token, CancellationToken ct = default)
