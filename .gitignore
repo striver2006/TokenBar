@@ -46,6 +46,7 @@ tmp/
 
 # AI Assistant Sessions & Working Docs
 .zcode/
+# Claude Code：整个目录不进 Git（含 settings.json，Hook 配置需各机器自行配置）
 .claude/
 .agents/
 implementation_plan.md
@@ -69,3 +70,20 @@ TestResults/
 
 # 本地代码签名身份（每台机器各自配置，不进仓库；模板见 *.example）
 signing.local.env
+
+# ------------------------------------------------------------------------------
+# TriviumCode 编排器运行时目录 (.trivium/)
+# config.yaml 为团队共享策略，进 Git；其余为本机状态与探针结论，不进 Git
+# 由 `trivium init` 幂等写入
+# ------------------------------------------------------------------------------
+.trivium/bin/
+.trivium/logs/
+.trivium/lock/
+.trivium/state.json
+.trivium/config.local.yaml
+.trivium/admission.local.json
+# 版本迁移时 init 留下的原文备份（含本机注释，属一次性产物，不进 Git）
+.trivium/*.trivium-backup
+# 合并 Hook 前 init / trivium hooks 留下的原文备份（同上，不进 Git）
+.claude/settings.json.trivium-backup
+.zcode/config.json.trivium-backup
