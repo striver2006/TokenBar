@@ -915,4 +915,97 @@ final class GeminiWeeklyQuotaRegressionTests: XCTestCase {
         LocalizationManager.shared.setLanguage(.en)
         XCTAssertEqual(quota.weeklyUnavailableNote(), "Weekly quota unavailable")
     }
+
+    // MARK: - 缓存探针超时后不重复查询、退化告警去重
+
+    func testIsJustTimedOutEndpointOnlySkipsSamePortAndToken() {
+        // 与 Windows 的 JustTimedOutEndpoint_OnlySkipsTheSamePortAndToken 对应
+        let timedOut = GeminiService.CachedLocalServer(
+            port: Fixtures.httpsPort, csrfToken: Fixtures.hubCsrf, source: .hubDiscovery, lsVersion: "2.38.0")
+
+        XCTAssertTrue(GeminiService.isJustTimedOutEndpoint(timedOut, port: Fixtures.httpsPort, csrfToken: Fixtures.hubCsrf))
+        XCTAssertFalse(GeminiService.isJustTimedOutEndpoint(timedOut, port: Fixtures.httpsPort + 1, csrfToken: Fixtures.hubCsrf))
+        XCTAssertFalse(GeminiService.isJustTimedOutEndpoint(timedOut, port: Fixtures.httpsPort, csrfToken: "rotated-token"))
+        // 缓存探针是快速失败（没超时），或这一轮根本没走过缓存探针：不跳过任何端点
+        XCTAssertFalse(GeminiService.isJustTimedOutEndpoint(nil, port: Fixtures.httpsPort, csrfToken: Fixtures.hubCsrf))
+    }
+
+    func testQueryLanguageServerQuotaReportsWhetherItTimedOut() async {
+        func response(_ body: String, status: Int = 200, to request: URLRequest) -> (Data, URLResponse) {
+            return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)! as URLResponse)
+        }
+        let port = Fixtures.httpsPort
+        let token = Fixtures.hubCsrf
+
+        // 强制刷新超时、读缓存命中：出现过超时，但结果非空
+        let recorder = RequestRecorder()
+        let cacheHit = await GeminiService.queryLanguageServerQuotaWithOutcome(port: port, csrfToken: token) { request in
+            recorder.record(request)
+            if recorder.bodies.last == "{\"force_refresh\": true}" { throw URLError(.timedOut) }
+            return response(Fixtures.realSummaryWithGeminiGroup, to: request)
+        }
+        XCTAssertNotNil(cacheHit.result)
+        XCTAssertTrue(cacheHit.timedOut)
+
+        // 强制刷新与读缓存都超时：未命中，且标出超时——扫描阶段据此不再对同一端点问第二遍
+        let doubleTimeout = await GeminiService.queryLanguageServerQuotaWithOutcome(port: port, csrfToken: token) { _ in
+            throw URLError(.timedOut)
+        }
+        XCTAssertNil(doubleTimeout.result)
+        XCTAssertTrue(doubleTimeout.timedOut)
+
+        // 快速失败（非 2xx、连接被拒）不算超时：重试只要几毫秒，扫描阶段照常再问
+        let non2xx = await GeminiService.queryLanguageServerQuotaWithOutcome(port: port, csrfToken: token) { request in
+            return response("", status: 503, to: request)
+        }
+        XCTAssertNil(non2xx.result)
+        XCTAssertFalse(non2xx.timedOut)
+
+        let refused = await GeminiService.queryLanguageServerQuotaWithOutcome(port: port, csrfToken: token) { _ in
+            throw URLError(.cannotConnectToHost)
+        }
+        XCTAssertNil(refused.result)
+        XCTAssertFalse(refused.timedOut)
+    }
+
+    func testClassifyRemoteWarningDemotesSteadyDegradationToInfo() async throws {
+        // 与 Windows 的 RemoteWarning_SteadyDegradationIsDemotedToInfo_UntilCauseChanges 对应
+        let fixture = GeminiRouteFixture()
+        await fixture.summary(Fixtures.realSummaryWithoutGeminiGroup, host: Fixtures.dailyHost)
+        await fixture.summary(Fixtures.realSummaryWithoutGeminiGroup, host: Fixtures.prodHost)
+        await fixture.models(Fixtures.realModels, host: Fixtures.dailyHost)
+
+        let outcome = try await resolve(fixture)
+        let warning = try XCTUnwrap(outcome.warnings.first)
+        XCTAssertEqual(outcome.warnings.count, 1)
+
+        // 真实响应解出来的退化行必须能被识别：带前缀，去重键只含原因、不含逐端点诊断（那里的耗时每轮都变）
+        XCTAssertTrue(GeminiService.isRemoteDegradation(warning))
+        XCTAssertEqual(
+            GeminiService.remoteDegradationPrefix + "没拿到周额度。原因=各端点均无 Gemini 组，进入按模型回退",
+            GeminiService.remoteDegradationKey(warning))
+
+        // 第一次退化：WARN，记住原因
+        let first = GeminiService.classifyRemoteWarning(warning, lastDegradation: nil)
+        XCTAssertTrue(first.warn)
+        XCTAssertEqual(first.remembered, GeminiService.remoteDegradationKey(warning))
+
+        // 下一轮原因相同：降为 INFO，记住的原因不变
+        let steady = GeminiService.classifyRemoteWarning(warning, lastDegradation: first.remembered)
+        XCTAssertFalse(steady.warn)
+        XCTAssertEqual(steady.remembered, first.remembered)
+
+        // 原因变了（比如某个端点回了只有 5h 桶的 Gemini 组）：重新 WARN
+        let newCause = GeminiService.remoteDegradationPrefix + "没拿到周额度。原因=端点 \(Fixtures.dailyHost) 的响应里没有可解析的周桶"
+            + GeminiService.remoteDegradationDiagnosticsSeparator + "…"
+        let changed = GeminiService.classifyRemoteWarning(newCause, lastDegradation: first.remembered)
+        XCTAssertTrue(changed.warn)
+        XCTAssertNotEqual(changed.remembered, first.remembered)
+
+        // 判据自检不是退化行：每轮都 WARN，也不动去重状态
+        let selfCheck = "gemini 端点 \(Fixtures.dailyHost) 的响应含周额度特征，但采纳的组里解析不出周桶（桶字段名可能已变，或周桶在别的组里）：groups=[]"
+        let check = GeminiService.classifyRemoteWarning(selfCheck, lastDegradation: changed.remembered)
+        XCTAssertTrue(check.warn)
+        XCTAssertEqual(check.remembered, changed.remembered)
+    }
 }

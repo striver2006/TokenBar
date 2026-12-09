@@ -488,5 +488,59 @@ namespace TokenBar.Tests
             Assert.NotNull(window);
             Assert.Equal(50.0, window!.UsedPercentage, 3);
         }
+
+        // ---- 退化告警的级别：稳态降为 INFO，原因变化才再 WARN ----
+
+        private static async Task<string> ResolveRealDegradationWarning()
+        {
+            var backend = new FakeQuotaBackend();
+            backend.SummaryReturns(GeminiQuotaFixtures.Daily, GeminiQuotaFixtures.RealSummaryWithoutGeminiGroup);
+            backend.SummaryReturns(GeminiQuotaFixtures.Prod, GeminiQuotaFixtures.RealSummaryWithoutGeminiGroup);
+            backend.ModelsReturns(GeminiQuotaFixtures.Daily, GeminiQuotaFixtures.RealModels);
+            return Assert.Single((await Resolve(backend)).Warnings);
+        }
+
+        [Fact]
+        public async Task RemoteWarning_RealDegradationLine_IsKeyedByCauseNotByDiagnostics()
+        {
+            // 真实响应解出来的退化行必须能被识别：带前缀，去重键只含原因、不含逐端点诊断（那里的耗时每轮都变）
+            var warning = await ResolveRealDegradationWarning();
+
+            Assert.StartsWith(GeminiService.RemoteDegradationPrefix, warning);
+            Assert.Contains(GeminiService.RemoteDegradationDiagnosticsSeparator, warning);
+            // 键 = 行首到「。各端点：」之前，原因连前缀一起记
+            Assert.Equal(
+                $"{GeminiService.RemoteDegradationPrefix}没拿到周额度。原因=各端点均无 Gemini 组，进入按模型回退",
+                GeminiService.RemoteDegradationKey(warning));
+        }
+
+        [Fact]
+        public async Task RemoteWarning_SteadyDegradationIsDemotedToInfo_UntilCauseChanges()
+        {
+            // Antigravity 没开时每轮都走按模型回退：同一原因只 WARN 一次，之后降为 INFO，逐端点诊断仍随每轮的 INFO 行留痕
+            var warning = await ResolveRealDegradationWarning();
+
+            // 第一次退化：WARN，记住原因
+            var (warn, remembered) = GeminiService.ClassifyRemoteWarning(warning, lastDegradation: null);
+            Assert.True(warn);
+            Assert.Equal(GeminiService.RemoteDegradationKey(warning), remembered);
+
+            // 下一轮原因相同：降为 INFO，记住的原因不变
+            var (steadyWarn, steadyRemembered) = GeminiService.ClassifyRemoteWarning(warning, lastDegradation: remembered);
+            Assert.False(steadyWarn);
+            Assert.Equal(remembered, steadyRemembered);
+
+            // 原因变了（比如某个端点回了只有 5h 桶的 Gemini 组）：重新 WARN
+            var newCause = $"{GeminiService.RemoteDegradationPrefix}没拿到周额度。原因=端点 {GeminiQuotaFixtures.Daily} 的响应里没有可解析的周桶{GeminiService.RemoteDegradationDiagnosticsSeparator}…";
+            var (changedWarn, changedRemembered) = GeminiService.ClassifyRemoteWarning(newCause, lastDegradation: remembered);
+            Assert.True(changedWarn);
+            Assert.NotEqual(remembered, changedRemembered);
+
+            // 判据自检不是退化行：每轮都 WARN，也不动去重状态
+            const string selfCheck = "gemini 端点 daily-cloudcode-pa.googleapis.com 的响应含周额度特征，但采纳的组里解析不出周桶（桶字段名可能已变，或周桶在别的组里）：groups=[…]";
+            var (selfCheckWarn, selfCheckRemembered) = GeminiService.ClassifyRemoteWarning(selfCheck, lastDegradation: changedRemembered);
+            Assert.True(selfCheckWarn);
+            Assert.Equal(changedRemembered, selfCheckRemembered);
+        }
     }
 }

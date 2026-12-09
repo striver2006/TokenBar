@@ -300,6 +300,19 @@ namespace TokenBar.Tests
             Assert.False(tracker.TryGetKnown(LanguageServerPid, Started, out _, out _));
         }
 
+        [Fact]
+        public void JustTimedOutEndpoint_OnlySkipsTheSamePortAndToken()
+        {
+            // 缓存探针因超时落空后，扫描阶段只跳过刚才已经问过的那一对；端口或令牌换了就是新端点（进程重启），照常查询
+            var timedOut = new GeminiService.CachedLocalServer(HttpsPort, HubCsrf, GeminiService.CsrfTokenSource.HubDiscovery, "2.38.0");
+
+            Assert.True(GeminiService.IsJustTimedOutEndpoint(timedOut, HttpsPort, HubCsrf));
+            Assert.False(GeminiService.IsJustTimedOutEndpoint(timedOut, HttpsPort + 1, HubCsrf));
+            Assert.False(GeminiService.IsJustTimedOutEndpoint(timedOut, HttpsPort, "rotated-token"));
+            // 缓存探针是快速失败（没超时），或这一轮根本没走过缓存探针：不跳过任何端点
+            Assert.False(GeminiService.IsJustTimedOutEndpoint(null, HttpsPort, HubCsrf));
+        }
+
         // ---- 强制刷新超时后读缓存（R8） ----
 
         private static Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly,

@@ -589,9 +589,18 @@ namespace TokenBar.Services
         // 带着令牌来源与 lsVersion：走缓存的轮次也要能在命中日志里报出「令牌来源=…」。
         // 用不可变引用类型而不是值元组：定时轮次与设置页「测试连接」会并发读写这个静态字段，
         // 多字段的值元组赋值不是原子的，可能读到撕裂值；引用赋值是原子的。
-        private sealed record CachedLocalServer(int Port, string CsrfToken, CsrfTokenSource Source, string? LsVersion);
+        // internal 而非 private：单测要能造出它，验证「缓存探针超时后不再对同一端点重试」的判定。
+        internal sealed record CachedLocalServer(int Port, string CsrfToken, CsrfTokenSource Source, string? LsVersion);
 
         private static CachedLocalServer? _cachedLocalServer;
+
+        /// <summary>
+        /// 缓存探针刚因超时落空时，扫描阶段要不要跳过这对 (端口, 令牌)：一对都相同才算「刚才已经问过的那个端点」。
+        /// 进程重启后端口或令牌必然换了，新端点照常查询。timedOutCached 为 null（没超时，或没走过缓存探针）一律不跳过。
+        /// </summary>
+        internal static bool IsJustTimedOutEndpoint(CachedLocalServer? timedOutCached, int port, string csrfToken) =>
+            timedOutCached != null && timedOutCached.Port == port
+            && string.Equals(timedOutCached.CsrfToken, csrfToken, StringComparison.Ordinal);
 
         // 记住已经读过命令行的 language_server 进程（每个进程读一次，见 LanguageServerProcessTracker）。
         // 实例字段：GeminiService 是单例普通类而非 actor，设置页「测试连接」会与定时轮次并发进入，
@@ -687,14 +696,19 @@ namespace TokenBar.Services
             try
             {
                 // 0. 若有缓存的探针，先尝试一次快速请求
+                CachedLocalServer? timedOutCached = null;
                 if (_cachedLocalServer is { } cached)
                 {
-                    var (cachedResult, _) = await TryQueryLocalLanguageServerAsync(cached.Port, cached.CsrfToken, ct);
+                    var (cachedResult, _, cachedTimedOut) = await TryQueryLocalLanguageServerAsync(cached.Port, cached.CsrfToken, ct);
                     if (cachedResult != null)
                     {
-                        Log.Info("provider", $"provider=gemini 本地通道命中：port={cached.Port}，令牌来源={DescribeTokenSource(cached.Source)}{DescribeLsVersion(cached.LsVersion)}（沿用缓存，{sw.ElapsedMilliseconds}ms）");
+                        Log.Info("provider", $"provider=gemini 本地通道命中：port={cached.Port}，令牌来源={DescribeTokenSource(cached.Source)}{DescribeLsVersion(cached.LsVersion)}，周窗缺失={YesNo(cachedResult.Weekly == null)}（沿用缓存，{sw.ElapsedMilliseconds}ms）");
                         return cachedResult with { Source = cached.Source, LsVersion = cached.LsVersion };
                     }
+                    // 落空且出现过超时（强制刷新 2 秒、读缓存再 2 秒，最坏已耗 4 秒）：记下它，扫描阶段不再对
+                    // 同一对端口与令牌问第二遍——同样的请求再发一次只是把等待时间翻倍。
+                    // 快速失败（非 2xx、连接被拒）不在此列：重试只要几毫秒，还可能赶上服务刚起来的那一下。
+                    if (cachedTimedOut) timedOutCached = cached;
                     _cachedLocalServer = null;
                 }
 
@@ -766,15 +780,21 @@ namespace TokenBar.Services
 
                         foreach (var port in ports)
                         {
-                            var (result, missReason) = await TryQueryLocalLanguageServerAsync(port, csrfToken, ct);
+                            // 缓存探针刚因超时落空的同一端点：本轮不再问第二遍
+                            if (IsJustTimedOutEndpoint(timedOutCached, port, csrfToken))
+                            {
+                                reasons.Add($"pid {pid} port {port} 缓存探针已超时，本轮不再重试");
+                                continue;
+                            }
+                            var (result, missReason, _) = await TryQueryLocalLanguageServerAsync(port, csrfToken, ct);
                             if (result != null)
                             {
                                 var lsVersion = source == CsrfTokenSource.HubDiscovery ? hubEntry?.LsVersion : null;
                                 _cachedLocalServer = new CachedLocalServer(port, csrfToken, source, lsVersion);
-                                Log.Info("provider", $"provider=gemini 本地通道命中：port={port}，令牌来源={DescribeTokenSource(source)}{DescribeLsVersion(lsVersion)}（{sw.ElapsedMilliseconds}ms）");
+                                Log.Info("provider", $"provider=gemini 本地通道命中：port={port}，令牌来源={DescribeTokenSource(source)}{DescribeLsVersion(lsVersion)}，周窗缺失={YesNo(result.Weekly == null)}（{sw.ElapsedMilliseconds}ms）");
                                 return result with { Source = source, LsVersion = lsVersion };
                             }
-                            reasons.Add($"pid {pid} {missReason}");
+                            reasons.Add($"pid {pid} port {port} {missReason}");
                         }
                         if (ct.IsCancellationRequested) return null;
                     }
@@ -797,12 +817,15 @@ namespace TokenBar.Services
             $"https://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
 
         /// <summary>
-        /// 向本地 language_server 查一次额度的生产包装：接上真实的 HTTP。返回 (结果, 未命中时的原因)。
+        /// 向本地 language_server 查一次额度的生产包装：接上真实的 HTTP。返回 (结果, 未命中时的原因, 这次查询里是否出现过超时)。
         /// 非 2xx、连接失败、调用方取消都按未命中处理，不上抛（现状如此；取消后的远程请求会被同一个 ct 取消）。
+        /// 第三个值只在未命中时有意义：调用方据此决定扫描阶段还要不要对同一端点再问一遍。
         /// </summary>
-        private async Task<(LocalChannelResult? Result, string MissReason)> TryQueryLocalLanguageServerAsync(int port, string csrfToken, CancellationToken ct)
+        private async Task<(LocalChannelResult? Result, string MissReason, bool TimedOut)> TryQueryLocalLanguageServerAsync(int port, string csrfToken, CancellationToken ct)
         {
             var miss = "查询无窗口";
+            // HttpClient.Timeout 到点而调用方没有取消。读缓存命中时它也为真，但那时 Result 非空，调用方不看它
+            var timedOut = false;
             try
             {
                 var core = await QueryLocalLanguageServerAsync(port, csrfToken, async (body, token) =>
@@ -827,6 +850,7 @@ namespace TokenBar.Services
                     {
                         // HttpClient.Timeout 到点：交给核心改读缓存；这里先记下原因，读缓存也超时时别报成「查询无窗口」
                         miss = "查询超时";
+                        timedOut = true;
                         throw;
                     }
                     catch (HttpRequestException ex)
@@ -835,21 +859,21 @@ namespace TokenBar.Services
                         throw;
                     }
                 }, ct, reason => miss = reason);
-                if (core == null) return (null, miss);
+                if (core == null) return (null, miss, timedOut);
 
                 var (fiveHour, weekly, scopedWeekly, warnings, fromCache) = core.Value;
                 if (fromCache)
                     Log.Info("provider", $"provider=gemini 本地通道：port={port} 强制刷新超时，改读 language_server 的缓存后命中");
                 // Source 与 LsVersion 由调用方按这一轮的取值过程补上
-                return (new LocalChannelResult(fiveHour, weekly, scopedWeekly, warnings, CsrfTokenSource.None, null, fromCache), "");
+                return (new LocalChannelResult(fiveHour, weekly, scopedWeekly, warnings, CsrfTokenSource.None, null, fromCache), "", timedOut);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                return (null, "调用已取消");
+                return (null, "调用已取消", timedOut);
             }
             catch (Exception ex)
             {
-                return (null, $"查询失败（{ex.GetType().Name}）");
+                return (null, $"查询失败（{ex.GetType().Name}）", timedOut);
             }
         }
 
@@ -1969,8 +1993,8 @@ namespace TokenBar.Services
         internal const string AvailableModelsPath = "/v1internal:fetchAvailableModels";
 
         /// <summary>
-        /// 远程链路一轮的结果。WeeklyMissing = 这一轮没拿到周额度（Weekly 为 null）；Warnings 是该打成 WARN 的行——
-        /// 核心不直接写日志，由调用方落盘，测试据此断言「退化必留痕」。
+        /// 远程链路一轮的结果。WeeklyMissing = 这一轮没拿到周额度（Weekly 为 null）；Warnings 是告警行——
+        /// 核心不直接写日志，由调用方按级别落盘（退化行稳态时降为 INFO，见 ClassifyRemoteWarning），测试据此断言「退化必留痕」。
         /// </summary>
         internal sealed record RemoteQuotaOutcome(
             TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly,
@@ -1979,13 +2003,42 @@ namespace TokenBar.Services
             string Diagnostics,
             IReadOnlyList<string> Warnings);
 
+        // 退化告警行的开头；从开头到「。各端点：」之前是去重键（后面的逐端点诊断带耗时，每轮都不同，不能进键）
+        internal const string RemoteDegradationPrefix = "gemini 远程链路退化：";
+        internal const string RemoteDegradationDiagnosticsSeparator = "。各端点：";
+
+        // 上一次打成 WARN 的远程链路退化原因（RemoteDegradationKey 的返回值）；null = 上一轮没有退化。
+        // 稳态退化（Antigravity 没开时每轮都走按模型回退）只在原因变化时再打 WARN，见 ClassifyRemoteWarning。
+        // 只在带 provider 锁的刷新路径里读写；并发下最坏是多打一条 WARN，不加锁。
+        private string? _lastRemoteDegradation;
+
+        /// <summary>退化告警的去重键：「没拿到周额度。原因=…」，不含其后的逐端点诊断。</summary>
+        internal static string RemoteDegradationKey(string degradationLine)
+        {
+            var cut = degradationLine.IndexOf(RemoteDegradationDiagnosticsSeparator, StringComparison.Ordinal);
+            return cut >= 0 ? degradationLine[..cut] : degradationLine;
+        }
+
+        /// <summary>
+        /// 远程链路的一条告警该用什么级别落日志，返回 (是否 WARN, 要记住的退化原因)。
+        /// 退化行按原因去重：与上一次告警的原因相同即为稳态，降为 INFO（逐端点诊断仍随每轮的 INFO 行留痕）；
+        /// 原因变化才再打 WARN。不是退化的告警（判据自检）少见且指向解析器可能失效，每轮都是 WARN，也不动去重状态。
+        /// 恢复（某一轮拿到了周额度）由调用方把状态清空，见 FetchAntigravityQuotaCoreAsync。
+        /// </summary>
+        internal static (bool Warn, string? Remembered) ClassifyRemoteWarning(string line, string? lastDegradation)
+        {
+            if (!line.StartsWith(RemoteDegradationPrefix, StringComparison.Ordinal)) return (true, lastDegradation);
+            var key = RemoteDegradationKey(line);
+            return key == lastDegradation ? (false, lastDegradation) : (true, key);
+        }
+
         /// <summary>
         /// Fetches the real Antigravity quota (same source as the IDE's usage panel) and maps the
         /// "Gemini Models" group's weekly / 5-hour buckets to TokenWindows, alongside any "Gemini 4 Argon" scoped quota bucket.
         /// Throws QuotaAuthException on 401/403 so the caller can refresh and retry.
         ///
         /// 决策在 ResolveRemoteQuotaAsync（网络经委托注入，可用真实响应驱动）；这里只负责接上真实的 HTTP、
-        /// 把该打成 WARN 的行落日志、记一条带每端点诊断的 INFO。
+        /// 把告警行按级别落日志、记一条带每端点诊断的 INFO。
         /// </summary>
         private async Task<RemoteQuotaOutcome> FetchAntigravityQuotaCoreAsync(string accessToken, CancellationToken ct)
         {
@@ -1994,7 +2047,15 @@ namespace TokenBar.Services
                 (baseUrl, token) => PostCloudCodeOnceAsync(accessToken, QuotaSummaryPath, baseUrl, token),
                 (baseUrl, token) => PostCloudCodeOnceAsync(accessToken, AvailableModelsPath, baseUrl, token),
                 ct);
-            foreach (var line in outcome.Warnings) Log.Warn("provider", line);
+            foreach (var line in outcome.Warnings)
+            {
+                // 稳态退化：原因没变就降为 INFO，免得 Antigravity 没开时每 15 分钟重复一条相同的告警
+                var (warn, remembered) = ClassifyRemoteWarning(line, _lastRemoteDegradation);
+                if (warn) Log.Warn("provider", line);
+                else Log.Info("provider", line);
+                _lastRemoteDegradation = remembered;
+            }
+            if (!outcome.WeeklyMissing) _lastRemoteDegradation = null;   // 恢复后再次退化要重新告警
             Log.Info("provider", $"provider=gemini 远程链路 done in {sw.ElapsedMilliseconds}ms（模型回退={YesNo(outcome.UsedModelFallback)}，周窗缺失={YesNo(outcome.WeeklyMissing)}）{outcome.Diagnostics}");
             return outcome;
         }
@@ -2045,7 +2106,7 @@ namespace TokenBar.Services
                             var cause = scopedWeekly != null
                                 ? $"端点 {host} 的响应里没有账户级的周桶（按模型圈定的额度另计）"
                                 : $"端点 {host} 的响应里没有可解析的周桶";
-                            warnings.Add($"gemini 远程链路退化：没拿到周额度。原因={cause}。各端点：{string.Join("；", diagnostics)}");
+                            warnings.Add($"{RemoteDegradationPrefix}没拿到周额度。原因={cause}{RemoteDegradationDiagnosticsSeparator}{string.Join("；", diagnostics)}");
                         }
                         return new RemoteQuotaOutcome(fiveHour, weekly, scopedWeekly, weekly == null, false,
                             string.Join("；", diagnostics), warnings);
@@ -2075,7 +2136,7 @@ namespace TokenBar.Services
 
             // Older/alternative response shape: fall back to per-model quota and aggregate the gemini family.
             // 回退只产 5 小时窗，周窗恒为 null（fetchAvailableModels 的 quotaInfo 是 5 小时口径）——必须留痕。
-            warnings.Add($"gemini 远程链路退化：没拿到周额度。原因=各端点均无 Gemini 组，进入按模型回退。各端点：{string.Join("；", diagnostics)}");
+            warnings.Add($"{RemoteDegradationPrefix}没拿到周额度。原因=各端点均无 Gemini 组，进入按模型回退{RemoteDegradationDiagnosticsSeparator}{string.Join("；", diagnostics)}");
 
             // 回退逐端点、首个 2xx 即用（响应形状与端点无关的接口不必逐个解析）
             TokenWindow? fallbackFiveHour = null;

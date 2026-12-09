@@ -871,7 +871,8 @@ public actor GeminiService {
 
     /// 上一轮命中的本地服务。第 2 轮起先试它，省掉进程扫描。
     /// 带着令牌来源与 lsVersion：走缓存的轮次也要能在命中日志里报出「令牌来源=…」。
-    private struct CachedLocalServer: Sendable {
+    /// internal 而非 private：单测要能造出它，验证「缓存探针超时后不再对同一端点重试」的判定。
+    struct CachedLocalServer: Sendable {
         var port: Int
         var csrfToken: String
         var source: LocalTokenSource
@@ -886,6 +887,13 @@ public actor GeminiService {
     }
 
     private static var cachedLocalServerEndpoint: CachedLocalServer?
+
+    /// 缓存探针刚因超时落空时，扫描阶段要不要跳过这对 (端口, 令牌)：一对都相同才算「刚才已经问过的那个端点」。
+    /// 进程重启后端口或令牌必然换了，新端点照常查询。timedOutCached 为 nil（没超时，或没走过缓存探针）一律不跳过。
+    static func isJustTimedOutEndpoint(_ timedOutCached: CachedLocalServer?, port: Int, csrfToken: String) -> Bool {
+        guard let timedOutCached else { return false }
+        return timedOutCached.port == port && timedOutCached.csrfToken == csrfToken
+    }
 
     struct LocalLanguageServerCandidate: Sendable {
         let pid: pid_t
@@ -976,17 +984,22 @@ public actor GeminiService {
     func fetchLocalAntigravityQuota() async -> LocalChannelResult? {
         let started = Date()
         // 0. 若有缓存的可用探针，先尝试一次极速请求（通常 <10ms）
+        var timedOutCached: CachedLocalServer?
         if let cached = Self.cachedLocalServerEndpoint {
-            let (cachedQuery, _) = await tryQueryLanguageServerQuota(port: cached.port, csrfToken: cached.csrfToken)
+            let (cachedQuery, _, cachedTimedOut) = await tryQueryLanguageServerQuota(port: cached.port, csrfToken: cached.csrfToken)
             if var result = cachedQuery {
                 let cachedSource = Self.describeTokenSource(cached.source)
                 let cachedLsVersion = Self.describeLsVersion(cached.lsVersion)
                 let cachedElapsed = Self.elapsedMilliseconds(since: started)
-                Self.logProviderInfo("provider=gemini 本地通道命中：port=\(cached.port)，令牌来源=\(cachedSource)\(cachedLsVersion)（沿用缓存，\(cachedElapsed)ms）")
+                Self.logProviderInfo("provider=gemini 本地通道命中：port=\(cached.port)，令牌来源=\(cachedSource)\(cachedLsVersion)，周窗缺失=\(Self.yesNo(result.weekly == nil))（沿用缓存，\(cachedElapsed)ms）")
                 result.tokenSource = cached.source
                 result.lsVersion = cached.lsVersion
                 return result
             }
+            // 落空且出现过超时（强制刷新 2 秒、读缓存再 2 秒，最坏已耗 4 秒）：记下它，扫描阶段不再对
+            // 同一对端口与令牌问第二遍——同样的请求再发一次只是把等待时间翻倍。
+            // 快速失败（非 2xx、连接被拒）不在此列：重试只要几毫秒，还可能赶上服务刚起来的那一下。
+            if cachedTimedOut { timedOutCached = cached }
             Self.cachedLocalServerEndpoint = nil
         }
 
@@ -1011,14 +1024,19 @@ public actor GeminiService {
         var reasons: [String] = []
         for server in scan.candidates {
             for port in server.ports {
-                let (query, missReason) = await tryQueryLanguageServerQuota(port: port, csrfToken: server.csrfToken)
+                // 缓存探针刚因超时落空的同一端点：本轮不再问第二遍
+                if Self.isJustTimedOutEndpoint(timedOutCached, port: port, csrfToken: server.csrfToken) {
+                    reasons.append("pid \(server.pid) port \(port) 缓存探针已超时，本轮不再重试")
+                    continue
+                }
+                let (query, missReason, _) = await tryQueryLanguageServerQuota(port: port, csrfToken: server.csrfToken)
                 if var result = query {
                     Self.cachedLocalServerEndpoint = CachedLocalServer(
                         port: port, csrfToken: server.csrfToken, source: server.tokenSource, lsVersion: server.lsVersion)
                     let source = Self.describeTokenSource(server.tokenSource)
                     let lsVersion = Self.describeLsVersion(server.lsVersion)
                     let elapsed = Self.elapsedMilliseconds(since: started)
-                    Self.logProviderInfo("provider=gemini 本地通道命中：port=\(port)，令牌来源=\(source)\(lsVersion)（\(elapsed)ms）")
+                    Self.logProviderInfo("provider=gemini 本地通道命中：port=\(port)，令牌来源=\(source)\(lsVersion)，周窗缺失=\(Self.yesNo(result.weekly == nil))（\(elapsed)ms）")
                     result.tokenSource = server.tokenSource
                     result.lsVersion = server.lsVersion
                     return result
@@ -1033,10 +1051,10 @@ public actor GeminiService {
     }
 
     /// 向本地 language_server 查一次额度的生产包装：接上真实的 URLSession（自签证书、2 秒超时）。
-    /// 返回 (结果, 未命中时的原因)，与 Windows 端 TryQueryLocalLanguageServerAsync 同形。
-    private func tryQueryLanguageServerQuota(port: Int, csrfToken: String) async -> (result: LocalChannelResult?, missReason: String) {
+    /// 返回 (结果, 未命中时的原因, 这次查询里是否出现过超时)，与 Windows 端 TryQueryLocalLanguageServerAsync 同形。
+    private func tryQueryLanguageServerQuota(port: Int, csrfToken: String) async -> (result: LocalChannelResult?, missReason: String, timedOut: Bool) {
         let session = Self.localLanguageServerSession
-        let query = await Self.queryLanguageServerQuotaWithReason(port: port, csrfToken: csrfToken) { request in
+        let query = await Self.queryLanguageServerQuotaWithOutcome(port: port, csrfToken: csrfToken) { request in
             return try await session.data(for: request)
         }
         if let result = query.result {
@@ -1073,15 +1091,27 @@ public actor GeminiService {
         return query.result
     }
 
-    /// 同上，并带上未命中原因（只进日志）：查询无窗口 / 查询非 2xx / 查询超时 / 连接失败 / 调用已取消……
-    /// 原因取自最后一次请求，读缓存那一下的结果覆盖前一下的。
+    /// 旧签名的薄包装：既有用例按 (result, missReason) 两元组解构。生产包装与新的用例走 queryLanguageServerQuotaWithOutcome。
     static func queryLanguageServerQuotaWithReason(
         port: Int,
         csrfToken: String,
         send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
     ) async -> (result: LocalChannelResult?, missReason: String) {
+        let query = await queryLanguageServerQuotaWithOutcome(port: port, csrfToken: csrfToken, send: send)
+        return (query.result, query.missReason)
+    }
+
+    /// 同 queryLanguageServerQuota，并带上未命中原因（只进日志）：查询无窗口 / 查询非 2xx / 查询超时 / 连接失败 / 调用已取消……
+    /// 原因取自最后一次请求，读缓存那一下的结果覆盖前一下的。
+    /// timedOut：这次查询里是否出现过超时（URLError(.timedOut)，而调用方没有取消）。读缓存命中时它也为真，
+    /// 但那时 result 非空；只在未命中时有意义——调用方据此决定扫描阶段还要不要对同一端点再问一遍。
+    static func queryLanguageServerQuotaWithOutcome(
+        port: Int,
+        csrfToken: String,
+        send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    ) async -> (result: LocalChannelResult?, missReason: String, timedOut: Bool) {
         guard !csrfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return (nil, "令牌为空白")
+            return (nil, "令牌为空白", false)
         }
 
         func fetch(forceRefresh: Bool) async throws -> (Data, URLResponse) {
@@ -1093,34 +1123,36 @@ public actor GeminiService {
 
         let response: (Data, URLResponse)
         var fromCache = false
+        var timedOut = false
         do {
             response = try await fetch(forceRefresh: true)
         } catch {
             // 只有「超时」才值得改读缓存；调用方取消、连接失败都直接算未命中
             guard (error as? URLError)?.code == .timedOut else {
-                return (nil, describeLocalQueryFailure(error))
+                return (nil, describeLocalQueryFailure(error), false)
             }
+            timedOut = true
             do {
                 response = try await fetch(forceRefresh: false)
                 fromCache = true
             } catch {
-                return (nil, "查询超时，读缓存也失败")
+                return (nil, "查询超时，读缓存也失败", true)
             }
         }
 
         let (data, urlResponse) = response
         guard let http = urlResponse as? HTTPURLResponse else {
-            return (nil, "响应不是 HTTP")
+            return (nil, "响应不是 HTTP", timedOut)
         }
         guard (200..<300).contains(http.statusCode) else {
-            return (nil, "查询非 2xx（HTTP \(http.statusCode)）")
+            return (nil, "查询非 2xx（HTTP \(http.statusCode)）", timedOut)
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return (nil, "响应不是 JSON")
+            return (nil, "响应不是 JSON", timedOut)
         }
         let (fiveHour, weekly, scopedWeekly) = Self.parseGeminiGroupWindows(json)
         guard fiveHour != nil || weekly != nil || scopedWeekly != nil else {
-            return (nil, "查询无窗口")
+            return (nil, "查询无窗口", timedOut)
         }
 
         var result = LocalChannelResult()
@@ -1131,7 +1163,7 @@ public actor GeminiService {
         if weekly == nil, Self.looksLikeGeminiWeeklyPresent(json) {
             result.warnings.append("gemini 本地 language_server（port=\(port)）的响应含周额度特征，但采纳的组里解析不出周桶（桶字段名可能已变，或周桶在别的组里）：groups=[\(Self.describeSummaryGroups(json))]")
         }
-        return (result, "")
+        return (result, "", timedOut)
     }
 
     /// 本地查询失败时未命中日志里的一句话。取消与超时各有各的说法，其余按异常类型记。
@@ -1589,8 +1621,9 @@ public actor GeminiService {
         }
     }
 
-    /// 远程链路一轮的结果。weeklyMissing = 这一轮没拿到周额度（weekly 为 nil）；warnings 是该打成 WARN 的行——
-    /// 由 fetchAntigravityQuotaOutcome 落日志，测试据此断言「退化必留痕」。
+    /// 远程链路一轮的结果。weeklyMissing = 这一轮没拿到周额度（weekly 为 nil）；warnings 是告警行——
+    /// 由 fetchAntigravityQuotaOutcome 按级别落日志（退化行稳态时降为 INFO，见 classifyRemoteWarning），
+    /// 测试据此断言「退化必留痕」。
     /// 字段与 Windows 端 GeminiService.RemoteQuotaOutcome 一一对应。
     struct RemoteQuotaOutcome {
         var fiveHour: TokenWindow?
@@ -1602,6 +1635,36 @@ public actor GeminiService {
         /// 每端点一行，供 INFO 日志；不含账号标识
         var diagnostics: String
         var warnings: [String]
+    }
+
+    /// 退化告警行的开头；从开头到「。各端点：」之前是去重键（后面的逐端点诊断带耗时，每轮都不同，不能进键）
+    static let remoteDegradationPrefix = "gemini 远程链路退化："
+    static let remoteDegradationDiagnosticsSeparator = "。各端点："
+
+    /// 上一次打成 WARN 的远程链路退化原因（remoteDegradationKey 的返回值）；nil = 上一轮没有退化。
+    /// 稳态退化（Antigravity 没开时每轮都走按模型回退）只在原因变化时再打 WARN，见 classifyRemoteWarning。
+    private var lastRemoteDegradation: String?
+
+    /// 这一行是不是退化告警（而不是判据自检之类的其它告警）
+    static func isRemoteDegradation(_ line: String) -> Bool {
+        line.hasPrefix(remoteDegradationPrefix)
+    }
+
+    /// 退化告警的去重键：「没拿到周额度。原因=…」，不含其后的逐端点诊断。
+    static func remoteDegradationKey(_ degradationLine: String) -> String {
+        guard let cut = degradationLine.range(of: remoteDegradationDiagnosticsSeparator) else { return degradationLine }
+        return String(degradationLine[degradationLine.startIndex..<cut.lowerBound])
+    }
+
+    /// 远程链路的一条告警该用什么级别落日志，返回 (是否 WARN, 要记住的退化原因)。
+    /// 退化行按原因去重：与上一次告警的原因相同即为稳态，降为 INFO（逐端点诊断仍随每轮的 INFO 行留痕）；
+    /// 原因变化才再打 WARN。不是退化的告警（判据自检）少见且指向解析器可能失效，每轮都是 WARN，也不动去重状态。
+    /// 恢复（某一轮拿到了周额度）由调用方把状态清空，见 logRemoteQuotaOutcome。
+    static func classifyRemoteWarning(_ line: String, lastDegradation: String?) -> (warn: Bool, remembered: String?) {
+        guard isRemoteDegradation(line) else { return (warn: true, remembered: lastDegradation) }
+        let key = remoteDegradationKey(line)
+        if key == lastDegradation { return (warn: false, remembered: lastDegradation) }
+        return (warn: true, remembered: key)
     }
 
     /// 旧签名的薄包装：既有用例对它做三元组解构。新的调用方与用例走 fetchAntigravityQuotaOutcome。
@@ -1654,7 +1717,7 @@ public actor GeminiService {
                             ? "端点 \(host) 的响应里没有账户级的周桶（按模型圈定的额度另计）"
                             : "端点 \(host) 的响应里没有可解析的周桶"
                         let soFar = diagnostics.joined(separator: "；")
-                        warnings.append("gemini 远程链路退化：没拿到周额度。原因=\(cause)。各端点：\(soFar)")
+                        warnings.append("\(Self.remoteDegradationPrefix)没拿到周额度。原因=\(cause)\(Self.remoteDegradationDiagnosticsSeparator)\(soFar)")
                     }
                     return logRemoteQuotaOutcome(RemoteQuotaOutcome(
                         fiveHour: fiveHour, weekly: weekly, scopedWeekly: scopedWeekly,
@@ -1680,7 +1743,7 @@ public actor GeminiService {
         // Older/alternative response shape: fall back to per-model quota and aggregate the gemini family.
         // 回退只产 5 小时窗，周窗恒为 nil（fetchAvailableModels 的 quotaInfo 是 5 小时口径）——必须留痕。
         let summarySoFar = diagnostics.joined(separator: "；")
-        warnings.append("gemini 远程链路退化：没拿到周额度。原因=各端点均无 Gemini 组，进入按模型回退。各端点：\(summarySoFar)")
+        warnings.append("\(Self.remoteDegradationPrefix)没拿到周额度。原因=各端点均无 Gemini 组，进入按模型回退\(Self.remoteDegradationDiagnosticsSeparator)\(summarySoFar)")
 
         // 回退逐端点、首个 2xx 即用（响应形状与端点无关的接口不必逐个解析）
         var fallbackFiveHour: TokenWindow?
@@ -1717,9 +1780,15 @@ public actor GeminiService {
             diagnostics: diagnostics.joined(separator: "；"), warnings: warnings), started: started)
     }
 
-    /// 把结果里的 WARN 行落日志，再记一条带每端点诊断与总耗时的 INFO，然后原样返回。
+    /// 把结果里的告警行按级别落日志（稳态退化降为 INFO），再记一条带每端点诊断与总耗时的 INFO，然后原样返回。
     private func logRemoteQuotaOutcome(_ outcome: RemoteQuotaOutcome, started: Date) -> RemoteQuotaOutcome {
-        for line in outcome.warnings { Self.logProviderWarning(line) }
+        for line in outcome.warnings {
+            // 稳态退化：原因没变就降为 INFO，免得 Antigravity 没开时每 15 分钟重复一条相同的告警
+            let (warn, remembered) = Self.classifyRemoteWarning(line, lastDegradation: lastRemoteDegradation)
+            if warn { Self.logProviderWarning(line) } else { Self.logProviderInfo(line) }
+            lastRemoteDegradation = remembered
+        }
+        if !outcome.weeklyMissing { lastRemoteDegradation = nil }   // 恢复后再次退化要重新告警
         let fallbackText = outcome.usedModelFallback ? "是" : "否"
         let missingText = outcome.weeklyMissing ? "是" : "否"
         let totalMs = Self.elapsedMilliseconds(since: started)
