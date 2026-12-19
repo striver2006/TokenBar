@@ -877,6 +877,7 @@ public actor GeminiService {
         var csrfToken: String
         var source: LocalTokenSource
         var lsVersion: String?
+        var useHTTPS: Bool = true
     }
 
     /// CSRF token 的来源。前两个与进程绑定，发现文件靠 pid 匹配（pid 可能被复用），排在最后。
@@ -901,6 +902,9 @@ public actor GeminiService {
         let ports: [Int]
         var tokenSource: LocalTokenSource = .argv
         var lsVersion: String? = nil
+        /// 明确已知的协议：来自 hub 发现文件时为 true（httpsPort）或 false（仅 httpPort）；
+        /// 来自 lsof 时为 nil（先试 HTTPS，TLS 握手失败再退 HTTP）。
+        var preferredUseHTTPS: Bool? = nil
     }
 
     /// 一次进程扫描的结果。`cloudCodeEndpoint` 只要看到启动参数就带上，与探针能否查通无关——
@@ -917,7 +921,7 @@ public actor GeminiService {
     }
 
     /// hub 发现文件（~/.gemini/antigravity/daemon/hub_*.json）的一条记录。
-    /// 文件名里的端口是 httpPort，本地通道用的是 httpsPort，以文件内容为准。
+    /// 2.38.0 等旧版提供有效 httpsPort；2.42.0 起 httpsPort 为 0、仅提供明文 httpPort。
     struct HubDiscoveryEntry: Sendable, Equatable {
         var pid: pid_t
         var httpsPort: Int
@@ -925,6 +929,13 @@ public actor GeminiService {
         var lsVersion: String?
         var csrfToken: String?
         var modifiedAt: Date
+
+        /// 首选可用端点：有有效 httpsPort 时优先走 https，否则回退到有效 httpPort。
+        var preferredEndpoint: (port: Int, useHTTPS: Bool)? {
+            if (1...65535).contains(httpsPort) { return (httpsPort, true) }
+            if let httpPort, (1...65535).contains(httpPort) { return (httpPort, false) }
+            return nil
+        }
     }
 
     /// 本地通道一次命中的结果。warnings 是该打成 WARN 的行（本地响应的判据自检），由 fetchQuota 落日志；
@@ -937,6 +948,7 @@ public actor GeminiService {
         var tokenSource: LocalTokenSource = .argv
         var lsVersion: String? = nil
         var fromCache = false
+        var usedHTTPS = true
     }
 
     /// 新版 language_server 不再从 argv 读 CSRF token（argv 对所有用户可见），改读环境变量；
@@ -986,12 +998,14 @@ public actor GeminiService {
         // 0. 若有缓存的可用探针，先尝试一次极速请求（通常 <10ms）
         var timedOutCached: CachedLocalServer?
         if let cached = Self.cachedLocalServerEndpoint {
-            let (cachedQuery, _, cachedTimedOut) = await tryQueryLanguageServerQuota(port: cached.port, csrfToken: cached.csrfToken)
+            let (cachedQuery, _, cachedTimedOut) = await tryQueryLanguageServerQuota(
+                port: cached.port, csrfToken: cached.csrfToken, useHTTPS: cached.useHTTPS, allowHTTPFallback: false)
             if var result = cachedQuery {
                 let cachedSource = Self.describeTokenSource(cached.source)
                 let cachedLsVersion = Self.describeLsVersion(cached.lsVersion)
                 let cachedElapsed = Self.elapsedMilliseconds(since: started)
-                Self.logProviderInfo("provider=gemini 本地通道命中：port=\(cached.port)，令牌来源=\(cachedSource)\(cachedLsVersion)，周窗缺失=\(Self.yesNo(result.weekly == nil))（沿用缓存，\(cachedElapsed)ms）")
+                let scheme = cached.useHTTPS ? "https" : "http"
+                Self.logProviderInfo("provider=gemini 本地通道命中：port=\(cached.port)（\(scheme)），令牌来源=\(cachedSource)\(cachedLsVersion)，周窗缺失=\(Self.yesNo(result.weekly == nil))（沿用缓存，\(cachedElapsed)ms）")
                 result.tokenSource = cached.source
                 result.lsVersion = cached.lsVersion
                 return result
@@ -1029,14 +1043,18 @@ public actor GeminiService {
                     reasons.append("pid \(server.pid) port \(port) 缓存探针已超时，本轮不再重试")
                     continue
                 }
-                let (query, missReason, _) = await tryQueryLanguageServerQuota(port: port, csrfToken: server.csrfToken)
+                let useHTTPS = server.preferredUseHTTPS ?? true
+                let allowHTTPFallback = server.preferredUseHTTPS == nil
+                let (query, missReason, _) = await tryQueryLanguageServerQuota(
+                    port: port, csrfToken: server.csrfToken, useHTTPS: useHTTPS, allowHTTPFallback: allowHTTPFallback)
                 if var result = query {
                     Self.cachedLocalServerEndpoint = CachedLocalServer(
-                        port: port, csrfToken: server.csrfToken, source: server.tokenSource, lsVersion: server.lsVersion)
+                        port: port, csrfToken: server.csrfToken, source: server.tokenSource, lsVersion: server.lsVersion, useHTTPS: result.usedHTTPS)
                     let source = Self.describeTokenSource(server.tokenSource)
                     let lsVersion = Self.describeLsVersion(server.lsVersion)
                     let elapsed = Self.elapsedMilliseconds(since: started)
-                    Self.logProviderInfo("provider=gemini 本地通道命中：port=\(port)，令牌来源=\(source)\(lsVersion)，周窗缺失=\(Self.yesNo(result.weekly == nil))（\(elapsed)ms）")
+                    let scheme = result.usedHTTPS ? "https" : "http"
+                    Self.logProviderInfo("provider=gemini 本地通道命中：port=\(port)（\(scheme)），令牌来源=\(source)\(lsVersion)，周窗缺失=\(Self.yesNo(result.weekly == nil))（\(elapsed)ms）")
                     result.tokenSource = server.tokenSource
                     result.lsVersion = server.lsVersion
                     return result
@@ -1052,9 +1070,16 @@ public actor GeminiService {
 
     /// 向本地 language_server 查一次额度的生产包装：接上真实的 URLSession（自签证书、2 秒超时）。
     /// 返回 (结果, 未命中时的原因, 这次查询里是否出现过超时)，与 Windows 端 TryQueryLocalLanguageServerAsync 同形。
-    private func tryQueryLanguageServerQuota(port: Int, csrfToken: String) async -> (result: LocalChannelResult?, missReason: String, timedOut: Bool) {
+    private func tryQueryLanguageServerQuota(
+        port: Int,
+        csrfToken: String,
+        useHTTPS: Bool = true,
+        allowHTTPFallback: Bool = false
+    ) async -> (result: LocalChannelResult?, missReason: String, timedOut: Bool) {
         let session = Self.localLanguageServerSession
-        let query = await Self.queryLanguageServerQuotaWithOutcome(port: port, csrfToken: csrfToken) { request in
+        let query = await Self.queryLanguageServerQuotaWithOutcome(
+            port: port, csrfToken: csrfToken, useHTTPS: useHTTPS, allowHTTPFallback: allowHTTPFallback
+        ) { request in
             return try await session.data(for: request)
         }
         if let result = query.result {
@@ -1066,8 +1091,9 @@ public actor GeminiService {
         return query
     }
 
-    static func localQuotaRequest(port: Int, csrfToken: String, forceRefresh: Bool) -> URLRequest? {
-        guard let url = URL(string: "https://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary") else { return nil }
+    static func localQuotaRequest(port: Int, csrfToken: String, forceRefresh: Bool, useHTTPS: Bool = true) -> URLRequest? {
+        let scheme = useHTTPS ? "https" : "http"
+        guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1075,6 +1101,18 @@ public actor GeminiService {
         req.httpBody = Data("{\"force_refresh\": \(forceRefresh)}".utf8)
         req.timeoutInterval = 2.0
         return req
+    }
+
+    /// 本地端口收到 HTTPS 握手失败（如 2.42.0 只开明文 HTTP 端口，TLS 握手报 URLError -1200）时允许回退 HTTP。
+    /// 超时、连接被拒、取消都不回退。
+    static func shouldFallbackToHTTP(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .secureConnectionFailed, .networkConnectionLost, .cannotParseResponse:
+            return true
+        default:
+            return false
+        }
     }
 
     /// 向本地 language_server 查一次额度：先发 force_refresh: true；仅当这一下超时时，改发
@@ -1108,37 +1146,51 @@ public actor GeminiService {
     static func queryLanguageServerQuotaWithOutcome(
         port: Int,
         csrfToken: String,
+        useHTTPS: Bool = true,
+        allowHTTPFallback: Bool = false,
         send: @Sendable (URLRequest) async throws -> (Data, URLResponse)
     ) async -> (result: LocalChannelResult?, missReason: String, timedOut: Bool) {
         guard !csrfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return (nil, "令牌为空白", false)
         }
 
-        func fetch(forceRefresh: Bool) async throws -> (Data, URLResponse) {
-            guard let request = Self.localQuotaRequest(port: port, csrfToken: csrfToken, forceRefresh: forceRefresh) else {
+        func fetch(forceRefresh: Bool, https: Bool) async throws -> (Data, URLResponse) {
+            guard let request = Self.localQuotaRequest(port: port, csrfToken: csrfToken, forceRefresh: forceRefresh, useHTTPS: https) else {
                 throw URLError(.badURL)
             }
             return try await send(request)
         }
 
-        let response: (Data, URLResponse)
-        var fromCache = false
-        var timedOut = false
-        do {
-            response = try await fetch(forceRefresh: true)
-        } catch {
-            // 只有「超时」才值得改读缓存；调用方取消、连接失败都直接算未命中
-            guard (error as? URLError)?.code == .timedOut else {
-                return (nil, describeLocalQueryFailure(error), false)
-            }
-            timedOut = true
+        func fetchWithCacheFallback(https: Bool) async -> (response: (Data, URLResponse)?, missReason: String, fromCache: Bool, timedOut: Bool, rawError: Error?) {
             do {
-                response = try await fetch(forceRefresh: false)
-                fromCache = true
+                let resp = try await fetch(forceRefresh: true, https: https)
+                return (resp, "", false, false, nil)
             } catch {
-                return (nil, "查询超时，读缓存也失败", true)
+                // 只有「超时」才值得改读缓存；调用方取消、连接失败都直接算未命中
+                guard (error as? URLError)?.code == .timedOut else {
+                    return (nil, describeLocalQueryFailure(error), false, false, error)
+                }
+                do {
+                    let resp = try await fetch(forceRefresh: false, https: https)
+                    return (resp, "", true, true, nil)
+                } catch {
+                    return (nil, "查询超时，读缓存也失败", false, true, error)
+                }
             }
         }
+
+        var activeHTTPS = useHTTPS
+        var attempt = await fetchWithCacheFallback(https: activeHTTPS)
+        if attempt.response == nil, activeHTTPS, allowHTTPFallback,
+           let rawError = attempt.rawError, Self.shouldFallbackToHTTP(rawError) {
+            activeHTTPS = false
+            attempt = await fetchWithCacheFallback(https: false)
+        }
+        guard let response = attempt.response else {
+            return (nil, attempt.missReason, attempt.timedOut)
+        }
+        let fromCache = attempt.fromCache
+        let timedOut = attempt.timedOut
 
         let (data, urlResponse) = response
         guard let http = urlResponse as? HTTPURLResponse else {
@@ -1160,6 +1212,7 @@ public actor GeminiService {
         result.weekly = weekly
         result.scopedWeekly = scopedWeekly
         result.fromCache = fromCache
+        result.usedHTTPS = activeHTTPS
         if weekly == nil, Self.looksLikeGeminiWeeklyPresent(json) {
             result.warnings.append("gemini 本地 language_server（port=\(port)）的响应含周额度特征，但采纳的组里解析不出周桶（桶字段名可能已变，或周桶在别的组里）：groups=[\(Self.describeSummaryGroups(json))]")
         }
@@ -1249,12 +1302,15 @@ public actor GeminiService {
             }
             let fromHub = argvToken == nil && environmentMissing && hub != nil
 
-            // 令牌来自发现文件：直接用 httpsPort，不调 listeningPorts（省掉 lsof）
+            // 令牌来自发现文件：直接用首选端口与协议，不调 listeningPorts（省掉 lsof）
             let ports: [Int]
-            if fromHub, let hub {
-                ports = [hub.httpsPort]
+            let preferredUseHTTPS: Bool?
+            if fromHub, let hub, let endpoint = hub.preferredEndpoint {
+                ports = [endpoint.port]
+                preferredUseHTTPS = endpoint.useHTTPS
             } else {
                 ports = listeningPorts(pid)
+                preferredUseHTTPS = nil
             }
             guard !ports.isEmpty else {
                 scan.skipReasons.append("pid \(pid) 没有监听端口")
@@ -1274,7 +1330,8 @@ public actor GeminiService {
                 csrfToken: csrfToken,
                 ports: ports,
                 tokenSource: tokenSource,
-                lsVersion: fromHub ? hub?.lsVersion : nil
+                lsVersion: fromHub ? hub?.lsVersion : nil,
+                preferredUseHTTPS: preferredUseHTTPS
             ))
         }
         return scan
@@ -1311,23 +1368,40 @@ public actor GeminiService {
         return pids
     }
 
-    /// 解析一份 hub 发现文件。pid 为正、httpsPort 在 1～65535、csrfToken 非空白才算有效，否则返回 nil；
-    /// httpPort 与 lsVersion 可缺。
+    /// 解析一份 hub 发现文件。pid 为正、csrfToken 非空白，且 httpsPort / httpPort 至少一个在 1～65535
+    /// （出现但越界或非整数则整份作废）；2.42.0 起 httpsPort 为 0、仅提供 httpPort。
     static func parseHubDiscoveryJSON(_ json: String, modifiedAt: Date) -> HubDiscoveryEntry? {
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let pid = jsonInt(object["pid"]), pid > 0, let pidValue = pid_t(exactly: pid),
-              let httpsPort = jsonInt(object["httpsPort"]), (1...65535).contains(httpsPort),
               let csrfToken = object["csrfToken"] as? String,
               !csrfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return HubDiscoveryEntry(
+
+        let httpsPort: Int
+        if let rawHttps = object["httpsPort"], !(rawHttps is NSNull) {
+            guard let parsed = jsonInt(rawHttps), (0...65535).contains(parsed) else { return nil }
+            httpsPort = parsed
+        } else {
+            httpsPort = 0
+        }
+
+        let httpPort: Int?
+        if let rawHttp = object["httpPort"], !(rawHttp is NSNull) {
+            guard let parsed = jsonInt(rawHttp), (0...65535).contains(parsed) else { return nil }
+            httpPort = parsed
+        } else {
+            httpPort = nil
+        }
+
+        let entry = HubDiscoveryEntry(
             pid: pidValue,
             httpsPort: httpsPort,
-            httpPort: jsonInt(object["httpPort"]),
+            httpPort: httpPort,
             lsVersion: object["lsVersion"] as? String,
             csrfToken: csrfToken,
             modifiedAt: modifiedAt
         )
+        return entry.preferredEndpoint != nil ? entry : nil
     }
 
     /// JSON 数值 → Int：整数才算；布尔在 Swift 里也能 cast 成 NSNumber，要排掉。
@@ -1364,7 +1438,7 @@ public actor GeminiService {
         return entries
             .filter { entry in
                 entry.pid == pid
-                    && (1...65535).contains(entry.httpsPort)
+                    && entry.preferredEndpoint != nil
                     && !(entry.csrfToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             .max { $0.modifiedAt < $1.modifiedAt }

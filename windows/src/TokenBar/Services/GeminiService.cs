@@ -4,7 +4,9 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -590,7 +592,7 @@ namespace TokenBar.Services
         // 用不可变引用类型而不是值元组：定时轮次与设置页「测试连接」会并发读写这个静态字段，
         // 多字段的值元组赋值不是原子的，可能读到撕裂值；引用赋值是原子的。
         // internal 而非 private：单测要能造出它，验证「缓存探针超时后不再对同一端点重试」的判定。
-        internal sealed record CachedLocalServer(int Port, string CsrfToken, CsrfTokenSource Source, string? LsVersion);
+        internal sealed record CachedLocalServer(int Port, string CsrfToken, CsrfTokenSource Source, string? LsVersion, bool UseHttps = true);
 
         private static CachedLocalServer? _cachedLocalServer;
 
@@ -610,15 +612,37 @@ namespace TokenBar.Services
         /// <summary>本地 language_server 的 CSRF token 从哪来。前两个与进程绑定，发现文件靠 pid 匹配，排在最后。</summary>
         internal enum CsrfTokenSource { None, Argv, Environment, HubDiscovery }
 
-        // hub 发现文件（~/.gemini/antigravity/daemon/hub_*.json）的一条记录。文件名里的端口是 httpPort，
-        // 本地通道用的是 httpsPort，以文件内容为准。
+        // hub 发现文件（~/.gemini/antigravity/daemon/hub_*.json）的一条记录。
+        // 2.38.0 等旧版提供有效 httpsPort；2.42.0 起 httpsPort 为 0、仅提供明文 httpPort。
         internal readonly record struct HubDiscoveryEntry(
-            int Pid, int HttpsPort, int HttpPort, string? LsVersion, string? CsrfToken, DateTime LastWriteUtc);
+            int Pid, int HttpsPort, int HttpPort, string? LsVersion, string? CsrfToken, DateTime LastWriteUtc)
+        {
+            /// <summary>首选可用端点：有有效 httpsPort 时优先走 https，否则回退到有效 httpPort。</summary>
+            internal bool TryGetPreferredEndpoint(out int port, out bool useHttps)
+            {
+                if (HttpsPort >= 1 && HttpsPort <= 65535)
+                {
+                    port = HttpsPort;
+                    useHttps = true;
+                    return true;
+                }
+                if (HttpPort >= 1 && HttpPort <= 65535)
+                {
+                    port = HttpPort;
+                    useHttps = false;
+                    return true;
+                }
+                port = 0;
+                useHttps = true;
+                return false;
+            }
+        }
 
         /// <summary>本地通道一次命中的结果。Source 与 LsVersion 只进日志，不参与任何决策。</summary>
         internal sealed record LocalChannelResult(
             TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly,
-            IReadOnlyList<string> Warnings, CsrfTokenSource Source, string? LsVersion, bool FromCache);
+            IReadOnlyList<string> Warnings, CsrfTokenSource Source, string? LsVersion, bool FromCache,
+            bool UsedHttps = true);
 
         private const string CsrfTokenFlag = "--csrf_token";
         private const string CsrfTokenValuePattern = @"[A-Za-z0-9_\-]+";
@@ -699,10 +723,12 @@ namespace TokenBar.Services
                 CachedLocalServer? timedOutCached = null;
                 if (_cachedLocalServer is { } cached)
                 {
-                    var (cachedResult, _, cachedTimedOut) = await TryQueryLocalLanguageServerAsync(cached.Port, cached.CsrfToken, ct);
+                    var (cachedResult, _, cachedTimedOut) = await TryQueryLocalLanguageServerAsync(
+                        cached.Port, cached.CsrfToken, ct, useHttps: cached.UseHttps, allowHttpFallback: false);
                     if (cachedResult != null)
                     {
-                        Log.Info("provider", $"provider=gemini 本地通道命中：port={cached.Port}，令牌来源={DescribeTokenSource(cached.Source)}{DescribeLsVersion(cached.LsVersion)}，周窗缺失={YesNo(cachedResult.Weekly == null)}（沿用缓存，{sw.ElapsedMilliseconds}ms）");
+                        var scheme = cached.UseHttps ? "https" : "http";
+                        Log.Info("provider", $"provider=gemini 本地通道命中：port={cached.Port}（{scheme}），令牌来源={DescribeTokenSource(cached.Source)}{DescribeLsVersion(cached.LsVersion)}，周窗缺失={YesNo(cachedResult.Weekly == null)}（沿用缓存，{sw.ElapsedMilliseconds}ms）");
                         return cachedResult with { Source = cached.Source, LsVersion = cached.LsVersion };
                     }
                     // 落空且出现过超时（强制刷新 2 秒、读缓存再 2 秒，最坏已耗 4 秒）：记下它，扫描阶段不再对
@@ -769,7 +795,7 @@ namespace TokenBar.Services
                             continue;
                         }
 
-                        // 令牌来自发现文件：端口直接用它的 httpsPort，不跑 netstat；否则照旧找监听端口
+                        // 令牌来自发现文件：端口直接用首选端口，不跑 netstat；否则照旧找监听端口
                         var ports = ResolvePorts(source, Array.Empty<int>(), hubEntry);
                         if (ports.Count == 0) ports = ResolvePorts(source, ListListeningPorts(pid), hubEntry);
                         if (ports.Count == 0)
@@ -777,6 +803,7 @@ namespace TokenBar.Services
                             reasons.Add($"pid {pid} 没有监听端口");
                             continue;
                         }
+                        var preferredUseHttps = ResolvePreferredUseHttps(source, hubEntry);
 
                         foreach (var port in ports)
                         {
@@ -786,12 +813,16 @@ namespace TokenBar.Services
                                 reasons.Add($"pid {pid} port {port} 缓存探针已超时，本轮不再重试");
                                 continue;
                             }
-                            var (result, missReason, _) = await TryQueryLocalLanguageServerAsync(port, csrfToken, ct);
+                            var (result, missReason, _) = await TryQueryLocalLanguageServerAsync(
+                                port, csrfToken, ct,
+                                useHttps: preferredUseHttps ?? true,
+                                allowHttpFallback: preferredUseHttps == null);
                             if (result != null)
                             {
                                 var lsVersion = source == CsrfTokenSource.HubDiscovery ? hubEntry?.LsVersion : null;
-                                _cachedLocalServer = new CachedLocalServer(port, csrfToken, source, lsVersion);
-                                Log.Info("provider", $"provider=gemini 本地通道命中：port={port}，令牌来源={DescribeTokenSource(source)}{DescribeLsVersion(lsVersion)}，周窗缺失={YesNo(result.Weekly == null)}（{sw.ElapsedMilliseconds}ms）");
+                                _cachedLocalServer = new CachedLocalServer(port, csrfToken, source, lsVersion, result.UsedHttps);
+                                var scheme = result.UsedHttps ? "https" : "http";
+                                Log.Info("provider", $"provider=gemini 本地通道命中：port={port}（{scheme}），令牌来源={DescribeTokenSource(source)}{DescribeLsVersion(lsVersion)}，周窗缺失={YesNo(result.Weekly == null)}（{sw.ElapsedMilliseconds}ms）");
                                 return result with { Source = source, LsVersion = lsVersion };
                             }
                             reasons.Add($"pid {pid} port {port} {missReason}");
@@ -813,59 +844,77 @@ namespace TokenBar.Services
             return null;
         }
 
-        private static string LocalLanguageServerUrl(int port) =>
-            $"https://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
+        internal static string LocalLanguageServerUrl(int port, bool useHttps = true) =>
+            $"{(useHttps ? "https" : "http")}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
+
+        /// <summary>
+        /// HTTPS 请求打到明文 HTTP 端口（2.42.0 只开 httpPort）时，.NET HttpClient 抛 TLS 握手异常。
+        /// 仅这类协议/握手错误允许改走 http:// 重试；超时、连接被拒、取消都不回退。
+        /// </summary>
+        internal static bool ShouldFallbackToHttp(Exception ex)
+        {
+            if (ex is HttpRequestException hre && hre.HttpRequestError == HttpRequestError.SecureConnectionError)
+                return true;
+            for (var cur = ex; cur != null; cur = cur.InnerException)
+            {
+                if (cur is AuthenticationException) return true;
+                if (cur is IOException ioe && ioe.InnerException is not SocketException) return true;
+            }
+            return false;
+        }
 
         /// <summary>
         /// 向本地 language_server 查一次额度的生产包装：接上真实的 HTTP。返回 (结果, 未命中时的原因, 这次查询里是否出现过超时)。
         /// 非 2xx、连接失败、调用方取消都按未命中处理，不上抛（现状如此；取消后的远程请求会被同一个 ct 取消）。
         /// 第三个值只在未命中时有意义：调用方据此决定扫描阶段还要不要对同一端点再问一遍。
         /// </summary>
-        private async Task<(LocalChannelResult? Result, string MissReason, bool TimedOut)> TryQueryLocalLanguageServerAsync(int port, string csrfToken, CancellationToken ct)
+        private async Task<(LocalChannelResult? Result, string MissReason, bool TimedOut)> TryQueryLocalLanguageServerAsync(
+            int port, string csrfToken, CancellationToken ct, bool useHttps = true, bool allowHttpFallback = false)
         {
             var miss = "查询无窗口";
             // HttpClient.Timeout 到点而调用方没有取消。读缓存命中时它也为真，但那时 Result 非空，调用方不看它
             var timedOut = false;
             try
             {
-                var core = await QueryLocalLanguageServerAsync(port, csrfToken, async (body, token) =>
-                {
-                    // 每次请求都从「查询无窗口」起算：强制刷新超时后改读缓存时，别把上一下的「查询超时」带下来
-                    miss = "查询无窗口";
-                    using var req = new HttpRequestMessage(HttpMethod.Post, LocalLanguageServerUrl(port));
-                    req.Headers.Add("x-codeium-csrf-token", csrfToken);
-                    req.Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
+                var core = await QueryLocalLanguageServerWithSchemeFallbackAsync(port, csrfToken, useHttps, allowHttpFallback,
+                    async (https, body, token) =>
+                    {
+                        // 每次请求都从「查询无窗口」起算：强制刷新超时后改读缓存时，别把上一下的「查询超时」带下来
+                        miss = "查询无窗口";
+                        using var req = new HttpRequestMessage(HttpMethod.Post, LocalLanguageServerUrl(port, https));
+                        req.Headers.Add("x-codeium-csrf-token", csrfToken);
+                        req.Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
 
-                    try
-                    {
-                        using var resp = await _localLanguageServerClient.SendAsync(req, token);
-                        if (!resp.IsSuccessStatusCode)
+                        try
                         {
-                            miss = $"查询非 2xx（HTTP {(int)resp.StatusCode}）";
-                            return null;
+                            using var resp = await _localLanguageServerClient.SendAsync(req, token);
+                            if (!resp.IsSuccessStatusCode)
+                            {
+                                miss = $"查询非 2xx（HTTP {(int)resp.StatusCode}）";
+                                return null;
+                            }
+                            return await resp.Content.ReadAsStringAsync(token);
                         }
-                        return await resp.Content.ReadAsStringAsync(token);
-                    }
-                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
-                    {
-                        // HttpClient.Timeout 到点：交给核心改读缓存；这里先记下原因，读缓存也超时时别报成「查询无窗口」
-                        miss = "查询超时";
-                        timedOut = true;
-                        throw;
-                    }
-                    catch (HttpRequestException ex)
-                    {
-                        miss = $"查询失败（{ex.GetType().Name}）";
-                        throw;
-                    }
-                }, ct, reason => miss = reason);
+                        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                        {
+                            // HttpClient.Timeout 到点：交给核心改读缓存；这里先记下原因，读缓存也超时时别报成「查询无窗口」
+                            miss = "查询超时";
+                            timedOut = true;
+                            throw;
+                        }
+                        catch (HttpRequestException ex)
+                        {
+                            miss = $"查询失败（{ex.GetType().Name}）";
+                            throw;
+                        }
+                    }, ct, reason => miss = reason);
                 if (core == null) return (null, miss, timedOut);
 
-                var (fiveHour, weekly, scopedWeekly, warnings, fromCache) = core.Value;
+                var (fiveHour, weekly, scopedWeekly, warnings, fromCache, usedHttps) = core.Value;
                 if (fromCache)
                     Log.Info("provider", $"provider=gemini 本地通道：port={port} 强制刷新超时，改读 language_server 的缓存后命中");
                 // Source 与 LsVersion 由调用方按这一轮的取值过程补上
-                return (new LocalChannelResult(fiveHour, weekly, scopedWeekly, warnings, CsrfTokenSource.None, null, fromCache), "", timedOut);
+                return (new LocalChannelResult(fiveHour, weekly, scopedWeekly, warnings, CsrfTokenSource.None, null, fromCache, usedHttps), "", timedOut);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -875,6 +924,43 @@ namespace TokenBar.Services
             {
                 return (null, $"查询失败（{ex.GetType().Name}）", timedOut);
             }
+        }
+
+        /// <summary>
+        /// 带 HTTPS→HTTP 协议回退的本地查询核心：未知端口协议（allowHttpFallback=true）时先走 HTTPS，
+        /// 仅在遇到 TLS 握手错误时改走 HTTP（并在 HTTP 上保留超时读缓存逻辑）。
+        /// </summary>
+        internal static async Task<(TokenWindow? FiveHour, TokenWindow? Weekly, TokenWindow? ScopedWeekly,
+            IReadOnlyList<string> Warnings, bool FromCache, bool UsedHttps)?>
+            QueryLocalLanguageServerWithSchemeFallbackAsync(int port, string csrfToken,
+                bool useHttps, bool allowHttpFallback,
+                Func<bool, string, CancellationToken, Task<string?>> post,
+                CancellationToken ct, Action<string>? noteMiss = null)
+        {
+            var activeHttps = useHttps;
+            Exception? tlsError = null;
+            var core = await QueryLocalLanguageServerAsync(port, csrfToken, async (body, token) =>
+            {
+                try
+                {
+                    return await post(activeHttps, body, token);
+                }
+                catch (HttpRequestException ex) when (activeHttps && allowHttpFallback && ShouldFallbackToHttp(ex))
+                {
+                    tlsError = ex;
+                    throw;
+                }
+            }, ct, noteMiss);
+
+            if (core == null && tlsError != null && activeHttps && allowHttpFallback && !ct.IsCancellationRequested)
+            {
+                activeHttps = false;
+                core = await QueryLocalLanguageServerAsync(port, csrfToken,
+                    (body, token) => post(false, body, token), ct, noteMiss);
+            }
+            if (core == null) return null;
+            var (fiveHour, weekly, scopedWeekly, warnings, fromCache) = core.Value;
+            return (fiveHour, weekly, scopedWeekly, warnings, fromCache, activeHttps);
         }
 
         /// <summary>
@@ -951,8 +1037,8 @@ namespace TokenBar.Services
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity", "daemon");
 
         /// <summary>
-        /// 解析一份 hub 发现文件。pid 为正、httpsPort 在 1～65535、csrfToken 非空白才算有效，否则返回 null；
-        /// httpPort 与 lsVersion 可缺。
+        /// 解析一份 hub 发现文件。pid 为正、csrfToken 非空白，且 httpsPort / httpPort 至少一个在 1～65535
+        /// （出现但越界或非整数则整份作废）；2.42.0 起 httpsPort 为 0、仅提供 httpPort。
         /// </summary>
         internal static HubDiscoveryEntry? ParseHubDiscoveryJson(string json, DateTime lastWriteUtc)
         {
@@ -962,23 +1048,37 @@ namespace TokenBar.Services
                 var root = doc.RootElement;
                 if (root.ValueKind != JsonValueKind.Object
                     || !TryReadInt(root, "pid", out var pid) || pid <= 0
-                    || !TryReadInt(root, "httpsPort", out var httpsPort) || httpsPort < 1 || httpsPort > 65535
                     || !root.TryGetProperty("csrfToken", out var tokenElement) || tokenElement.ValueKind != JsonValueKind.String)
                     return null;
 
                 var csrfToken = tokenElement.GetString();
                 if (string.IsNullOrWhiteSpace(csrfToken)) return null;
 
-                TryReadInt(root, "httpPort", out var httpPort);
+                if (!TryReadOptionalPort(root, "httpsPort", out var httpsPort)
+                    || !TryReadOptionalPort(root, "httpPort", out var httpPort))
+                    return null;
+
                 string? lsVersion = root.TryGetProperty("lsVersion", out var versionElement) && versionElement.ValueKind == JsonValueKind.String
                     ? versionElement.GetString()
                     : null;
-                return new HubDiscoveryEntry(pid, httpsPort, httpPort, lsVersion, csrfToken, lastWriteUtc);
+                var entry = new HubDiscoveryEntry(pid, httpsPort, httpPort, lsVersion, csrfToken, lastWriteUtc);
+                return entry.TryGetPreferredEndpoint(out _, out _) ? entry : null;
             }
             catch (JsonException)
             {
                 return null;
             }
+        }
+
+        /// <summary>读可选端口字段：缺失或 null 视为 0；存在时须为 0～65535 的整数，越界或类型不对返回 false。</summary>
+        private static bool TryReadOptionalPort(JsonElement parent, string name, out int port)
+        {
+            port = 0;
+            if (!parent.TryGetProperty(name, out var element) || element.ValueKind == JsonValueKind.Null)
+                return true;
+            return element.ValueKind == JsonValueKind.Number
+                && element.TryGetInt32(out port)
+                && port >= 0 && port <= 65535;
         }
 
         /// <summary>只认 JSON 数值（且须为整数）。pid、端口写成字符串的文件按无效处理，与 mac 端 jsonInt 同口径。</summary>
@@ -1035,7 +1135,7 @@ namespace TokenBar.Services
             foreach (var entry in entries)
             {
                 if (entry.Pid != pid) continue;
-                if (string.IsNullOrWhiteSpace(entry.CsrfToken) || entry.HttpsPort < 1 || entry.HttpsPort > 65535) continue;
+                if (string.IsNullOrWhiteSpace(entry.CsrfToken) || !entry.TryGetPreferredEndpoint(out _, out _)) continue;
                 if (newest == null || entry.LastWriteUtc > newest.Value.LastWriteUtc) newest = entry;
             }
             return newest;
@@ -1056,13 +1156,23 @@ namespace TokenBar.Services
             return (null, CsrfTokenSource.None);
         }
 
-        /// <summary>令牌来自发现文件时端口就是它的 httpsPort（不再跑 netstat）；否则用枚举到的监听端口。</summary>
+        /// <summary>令牌来自发现文件时端口就是它的首选端口（httpsPort 优先，否则 httpPort，不再跑 netstat）；否则用枚举到的监听端口。</summary>
         internal static IReadOnlyList<int> ResolvePorts(
             CsrfTokenSource source, IReadOnlyList<int> listeningPorts, HubDiscoveryEntry? hubEntry)
         {
             if (source != CsrfTokenSource.HubDiscovery) return listeningPorts;
-            var port = hubEntry?.HttpsPort ?? 0;
-            return port >= 1 && port <= 65535 ? new[] { port } : Array.Empty<int>();
+            return hubEntry is { } hub && hub.TryGetPreferredEndpoint(out var port, out _)
+                ? new[] { port }
+                : Array.Empty<int>();
+        }
+
+        /// <summary>令牌来自发现文件时已知端口协议（true=HTTPS、false=仅 HTTP）；否则为 null，查询时先 HTTPS、TLS 握手失败再退 HTTP。</summary>
+        internal static bool? ResolvePreferredUseHttps(CsrfTokenSource source, HubDiscoveryEntry? hubEntry)
+        {
+            if (source != CsrfTokenSource.HubDiscovery) return null;
+            return hubEntry is { } hub && hub.TryGetPreferredEndpoint(out _, out var useHttps)
+                ? useHttps
+                : null;
         }
 
         internal static string DescribeTokenSource(CsrfTokenSource source) => source switch

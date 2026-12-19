@@ -1008,4 +1008,124 @@ final class GeminiWeeklyQuotaRegressionTests: XCTestCase {
         XCTAssertTrue(check.warn)
         XCTAssertEqual(check.remembered, changed.remembered)
     }
+
+    // MARK: - 2.42.0 本地明文 HTTP 端口与 HTTPS→HTTP 回退
+
+    func testParseHubDiscoveryJSONAcceptsHttpOnlyEntryFor2420() {
+        let modified = Date(timeIntervalSince1970: 1_767_370_800)
+        let httpOnlyJSON = "{\"pid\":77090,\"httpsPort\":0,\"httpPort\":53575,\"lsVersion\":\"2.42.0\",\"csrfToken\":\"fixture-csrf\",\"subclientType\":\"hub\"}"
+        let entry = GeminiService.parseHubDiscoveryJSON(httpOnlyJSON, modifiedAt: modified)
+
+        XCTAssertEqual(entry?.pid, 77090)
+        XCTAssertEqual(entry?.httpsPort, 0)
+        XCTAssertEqual(entry?.httpPort, 53575)
+        XCTAssertEqual(entry?.lsVersion, "2.42.0")
+        XCTAssertEqual(entry?.preferredEndpoint?.port, 53575)
+        XCTAssertEqual(entry?.preferredEndpoint?.useHTTPS, false)
+
+        // 两个端口都为 0 或任一端口越界：整份作废
+        XCTAssertNil(GeminiService.parseHubDiscoveryJSON("{\"pid\":77090,\"httpsPort\":0,\"httpPort\":0,\"csrfToken\":\"t\"}", modifiedAt: modified))
+        XCTAssertNil(GeminiService.parseHubDiscoveryJSON("{\"pid\":77090,\"httpsPort\":70000,\"httpPort\":53575,\"csrfToken\":\"t\"}", modifiedAt: modified))
+        XCTAssertNil(GeminiService.parseHubDiscoveryJSON("{\"pid\":77090,\"httpsPort\":0,\"httpPort\":70000,\"csrfToken\":\"t\"}", modifiedAt: modified))
+    }
+
+    func testScanUsesHttpPortFromHubDiscoveryWhenHttpsPortIsZero() {
+        var listeningProbes = 0
+        let httpOnly = GeminiService.HubDiscoveryEntry(
+            pid: GeminiWeeklyQuotaFixtures.languageServerPid,
+            httpsPort: 0,
+            httpPort: 53575,
+            lsVersion: "2.42.0",
+            csrfToken: GeminiWeeklyQuotaFixtures.hubCsrf,
+            modifiedAt: Date(timeIntervalSince1970: 1_767_370_800)
+        )
+        let scan = GeminiService.scanLocalLanguageServers(
+            processList: Self.hubOnlyLanguageServerLine,
+            environment: { _ in nil },
+            listeningPorts: { _ in listeningProbes += 1; return [53575, 53633] },
+            hubEntries: [httpOnly]
+        )
+
+        XCTAssertEqual(scan.candidates.count, 1)
+        XCTAssertEqual(scan.candidates.first?.ports, [53575])
+        XCTAssertEqual(scan.candidates.first?.preferredUseHTTPS, false)
+        XCTAssertEqual(scan.candidates.first?.tokenSource, .hubDiscovery)
+        XCTAssertEqual(scan.candidates.first?.lsVersion, "2.42.0")
+        XCTAssertEqual(listeningProbes, 0)
+    }
+
+    func testQueryLanguageServerQuotaFallsBackToHttpOnTlsFailure() async {
+        final class SchemeRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var schemes: [String] = []
+            var bodies: [String] = []
+            func record(_ request: URLRequest) {
+                lock.lock()
+                schemes.append(request.url?.scheme ?? "")
+                bodies.append(request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? "")
+                lock.unlock()
+            }
+        }
+
+        // 1. 未知端口协议（allowHTTPFallback: true）：HTTPS 报 URLError -1200 后回退到 HTTP 并拿到周额度
+        let recorder = SchemeRecorder()
+        let fallback = await GeminiService.queryLanguageServerQuotaWithOutcome(
+            port: 53575, csrfToken: "fixture-csrf", useHTTPS: true, allowHTTPFallback: true
+        ) { request in
+            recorder.record(request)
+            if request.url?.scheme == "https" {
+                throw URLError(.secureConnectionFailed)
+            }
+            return (Data(Fixtures.realSummaryWithGeminiGroup.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        XCTAssertEqual(recorder.schemes, ["https", "http"])
+        XCTAssertNotNil(fallback.result?.weekly)
+        XCTAssertEqual(fallback.result?.usedHTTPS, false)
+        XCTAssertEqual(fallback.result?.fromCache, false)
+        XCTAssertEqual(fallback.missReason, "")
+
+        // 2. HTTPS 握手失败 → HTTP 强制刷新超时 → HTTP 读缓存命中
+        let cacheRecorder = SchemeRecorder()
+        let httpCache = await GeminiService.queryLanguageServerQuotaWithOutcome(
+            port: 53575, csrfToken: "fixture-csrf", useHTTPS: true, allowHTTPFallback: true
+        ) { request in
+            cacheRecorder.record(request)
+            if request.url?.scheme == "https" {
+                throw URLError(.secureConnectionFailed)
+            }
+            let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            if body.contains("true") {
+                throw URLError(.timedOut)
+            }
+            return (Data(Fixtures.realSummaryWithGeminiGroup.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        XCTAssertEqual(cacheRecorder.schemes, ["https", "http", "http"])
+        XCTAssertEqual(cacheRecorder.bodies, ["{\"force_refresh\": true}", "{\"force_refresh\": true}", "{\"force_refresh\": false}"])
+        XCTAssertNotNil(httpCache.result?.weekly)
+        XCTAssertEqual(httpCache.result?.usedHTTPS, false)
+        XCTAssertEqual(httpCache.result?.fromCache, true)
+
+        // 3. 连接被拒或明确锁定 HTTPS（allowHTTPFallback: false）：不回退到 HTTP
+        let refusedRecorder = SchemeRecorder()
+        let refused = await GeminiService.queryLanguageServerQuotaWithOutcome(
+            port: 53575, csrfToken: "fixture-csrf", useHTTPS: true, allowHTTPFallback: true
+        ) { request in
+            refusedRecorder.record(request)
+            throw URLError(.cannotConnectToHost)
+        }
+        XCTAssertNil(refused.result)
+        XCTAssertEqual(refusedRecorder.schemes, ["https"])
+
+        let pinnedRecorder = SchemeRecorder()
+        let pinned = await GeminiService.queryLanguageServerQuotaWithOutcome(
+            port: 53575, csrfToken: "fixture-csrf", useHTTPS: true, allowHTTPFallback: false
+        ) { request in
+            pinnedRecorder.record(request)
+            throw URLError(.secureConnectionFailed)
+        }
+        XCTAssertNil(pinned.result)
+        XCTAssertEqual(pinnedRecorder.schemes, ["https"])
+    }
 }

@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 using TokenBar.Models;
@@ -23,9 +25,9 @@ namespace TokenBar.Tests
         private const int HttpsPort = 54543;
 
         private static GeminiService.HubDiscoveryEntry Entry(
-            int pid = LanguageServerPid, int httpsPort = HttpsPort, string? token = HubCsrf,
+            int pid = LanguageServerPid, int httpsPort = HttpsPort, int httpPort = 54544, string? token = HubCsrf,
             string? lsVersion = "2.38.0", DateTime? lastWriteUtc = null) =>
-            new(pid, httpsPort, 54544, lsVersion, token, lastWriteUtc ?? new DateTime(2026, 12, 4, 22, 20, 0, DateTimeKind.Utc));
+            new(pid, httpsPort, httpPort, lsVersion, token, lastWriteUtc ?? new DateTime(2026, 12, 4, 22, 20, 0, DateTimeKind.Utc));
 
         private static bool IsLiveLanguageServer(int pid) => pid == LanguageServerPid;
 
@@ -121,8 +123,8 @@ namespace TokenBar.Tests
             {
                 Entry(token: "   "),                       // 令牌是空白
                 Entry(token: null),                        // 没有令牌
-                Entry(httpsPort: 0),                       // 端口越界
-                Entry(httpsPort: 70000),
+                Entry(httpsPort: 0, httpPort: 0),          // 两个端口都无效
+                Entry(httpsPort: 70000, httpPort: 0),      // 端口越界
                 Entry(httpsPort: HttpsPort),              // 唯一有效的一条
             };
 
@@ -494,6 +496,101 @@ namespace TokenBar.Tests
             Assert.NotNull(hit);
             Assert.NotNull(hit!.Value.Weekly);
             Assert.Empty(notes);
+        }
+
+        // ---- 2.42.0 本地明文 HTTP 端口与 HTTPS→HTTP 回退 ----
+
+        [Fact]
+        public void HubEntry_HttpOnly2420_IsAcceptedAndSelectsHttpPort()
+        {
+            var written = new DateTime(2026, 12, 19, 7, 37, 0, DateTimeKind.Utc);
+            var json = $"{{\"pid\":77090,\"httpsPort\":0,\"httpPort\":53575,\"lsVersion\":\"2.42.0\",\"csrfToken\":\"{HubCsrf}\",\"subclientType\":\"hub\"}}";
+
+            var entry = GeminiService.ParseHubDiscoveryJson(json, written);
+
+            Assert.NotNull(entry);
+            Assert.Equal(77090, entry!.Value.Pid);
+            Assert.Equal(0, entry.Value.HttpsPort);
+            Assert.Equal(53575, entry.Value.HttpPort);
+            Assert.Equal("2.42.0", entry.Value.LsVersion);
+            Assert.Equal(new[] { 53575 }, GeminiService.ResolvePorts(GeminiService.CsrfTokenSource.HubDiscovery, new[] { 99999 }, entry));
+            Assert.Equal(false, GeminiService.ResolvePreferredUseHttps(GeminiService.CsrfTokenSource.HubDiscovery, entry));
+            Assert.StartsWith("http://127.0.0.1:53575/", GeminiService.LocalLanguageServerUrl(53575, useHttps: false));
+
+            // 两个端口都为 0 或任一越界：整份作废
+            Assert.Null(GeminiService.ParseHubDiscoveryJson($"{{\"pid\":77090,\"httpsPort\":0,\"httpPort\":0,\"csrfToken\":\"{HubCsrf}\"}}", written));
+            Assert.Null(GeminiService.ParseHubDiscoveryJson($"{{\"pid\":77090,\"httpsPort\":70000,\"httpPort\":53575,\"csrfToken\":\"{HubCsrf}\"}}", written));
+            Assert.Null(GeminiService.ParseHubDiscoveryJson($"{{\"pid\":77090,\"httpsPort\":0,\"httpPort\":70000,\"csrfToken\":\"{HubCsrf}\"}}", written));
+        }
+
+        [Fact]
+        public async Task SchemeFallback_TlsFailure_FallsBackToHttpAndSupportsCacheRead()
+        {
+            // 1. HTTPS 报 TLS 握手异常 → 回退到 HTTP 并拿到周额度
+            var schemes = new List<bool>();
+            var fallback = await GeminiService.QueryLocalLanguageServerWithSchemeFallbackAsync(
+                53575, HubCsrf, useHttps: true, allowHttpFallback: true,
+                (https, body, ct) =>
+                {
+                    schemes.Add(https);
+                    if (https)
+                        throw new HttpRequestException("The SSL connection could not be established.", new AuthenticationException("Cannot determine the frame size"));
+                    return Task.FromResult<string?>(GeminiQuotaFixtures.RealSummaryWithGeminiGroup);
+                }, CancellationToken.None);
+
+            Assert.NotNull(fallback);
+            Assert.Equal(new[] { true, false }, schemes);
+            Assert.False(fallback!.Value.UsedHttps);
+            Assert.False(fallback.Value.FromCache);
+            Assert.NotNull(fallback.Value.Weekly);
+
+            // 2. HTTPS 握手失败 → HTTP 强制刷新超时 → HTTP 读缓存命中
+            var calls = new List<(bool Https, string Body)>();
+            var httpCache = await GeminiService.QueryLocalLanguageServerWithSchemeFallbackAsync(
+                53575, HubCsrf, useHttps: true, allowHttpFallback: true,
+                (https, body, ct) =>
+                {
+                    calls.Add((https, body));
+                    if (https)
+                        throw new HttpRequestException(HttpRequestError.SecureConnectionError, "TLS failed");
+                    if (body.Contains("true", StringComparison.Ordinal))
+                        throw new TaskCanceledException("timeout");
+                    return Task.FromResult<string?>(GeminiQuotaFixtures.RealSummaryWithGeminiGroup);
+                }, CancellationToken.None);
+
+            Assert.NotNull(httpCache);
+            Assert.Equal(new[] { (true, "{\"force_refresh\": true}"), (false, "{\"force_refresh\": true}"), (false, "{\"force_refresh\": false}") }, calls);
+            Assert.False(httpCache!.Value.UsedHttps);
+            Assert.True(httpCache.Value.FromCache);
+            Assert.NotNull(httpCache.Value.Weekly);
+        }
+
+        [Fact]
+        public async Task SchemeFallback_NonTlsFailureOrPinnedHttps_DoesNotFallBackToHttp()
+        {
+            // 连接被拒（非 TLS）：不回退到 HTTP
+            var refusedSchemes = new List<bool>();
+            var refused = await GeminiService.QueryLocalLanguageServerWithSchemeFallbackAsync(
+                53575, HubCsrf, useHttps: true, allowHttpFallback: true,
+                (https, body, ct) =>
+                {
+                    refusedSchemes.Add(https);
+                    throw new HttpRequestException("Connection refused", new SocketException((int)SocketError.ConnectionRefused));
+                }, CancellationToken.None);
+            Assert.Null(refused);
+            Assert.Equal(new[] { true }, refusedSchemes);
+
+            // 明确锁定 HTTPS（allowHttpFallback=false）：TLS 失败也不回退到 HTTP
+            var pinnedSchemes = new List<bool>();
+            var pinned = await GeminiService.QueryLocalLanguageServerWithSchemeFallbackAsync(
+                53575, HubCsrf, useHttps: true, allowHttpFallback: false,
+                (https, body, ct) =>
+                {
+                    pinnedSchemes.Add(https);
+                    throw new HttpRequestException(HttpRequestError.SecureConnectionError, "TLS failed");
+                }, CancellationToken.None);
+            Assert.Null(pinned);
+            Assert.Equal(new[] { true }, pinnedSchemes);
         }
     }
 }
